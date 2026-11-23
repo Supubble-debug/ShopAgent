@@ -4,11 +4,82 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
+	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
 	"github.com/LYP-leo/xzxg-shop/backend/src/rag"
 )
+
+// Only the current question, never quoted titles in appended history.
+func explicitDocumentTitle(query string) string {
+	query = strings.Split(query, "\n\n相关会话记忆：")[0]
+	if !strings.Contains(query, "根据") && !strings.Contains(query, "依据") && !strings.Contains(query, "只使用") && !strings.Contains(query, "仅使用") {
+		return ""
+	}
+	matches := regexp.MustCompile(`《([^《》]+)》`).FindAllStringSubmatch(query, -1)
+	title := ""
+	for _, m := range matches {
+		v := strings.TrimSpace(m[1])
+		if title != "" && title != v {
+			return ""
+		}
+		title = v
+	}
+	return title
+}
+func documentScopedArguments(raw json.RawMessage, title string) (json.RawMessage, *toolArgumentError) {
+	validated, err := decodeReadArguments(toolSearchKnowledge, raw, false)
+	if err != nil {
+		return nil, err
+	}
+	args := map[string]any{"query": validated.Query, "limit": validated.Limit, "document_title": title}
+	if validated.ProductID != "" {
+		args["product_id"] = validated.ProductID
+	}
+	// A model-proposed ID cannot override the user's title. ID-based disambiguation
+	// remains possible on the tool API when no single quoted title is enforced.
+	delete(args, "document_id")
+	if args["query"] == title {
+		args["query"] = ""
+	}
+	b, _ := json.Marshal(args)
+	if _, err := decodeReadToolArguments(toolSearchKnowledge, b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func scopedKnowledgeReadNeeded(plan rag.RetrievalPlan, result domain.RetrievalResult) bool {
+	// Layered product lookup has already spent one shared bounded lookup budget.
+	// Do not reset it through the old empty-query same-source fallback.
+	if result.Coverage != nil {
+		return false
+	}
+	if strings.TrimSpace(plan.Query) == "" || result.ExecutionStatus != "ok" || len(result.Items) != 0 || result.Channels["keyword"].Status != "ok" {
+		return false
+	}
+	// Explicit document constraints take precedence, including failed resolution.
+	if plan.DocumentTitle != "" || plan.DocumentID != "" {
+		return result.DocumentScope != nil && result.DocumentScope.Status == "resolved" && result.DocumentScope.DocumentID != "" && result.DocumentScope.ReadableChunks > 0
+	}
+	scope := result.Channels["scope"]
+	return plan.ProductID != "" && scope.Status == "ok" && scope.Count > 0
+}
+
+func knowledgeRetrievalAttempt(mode string, plan rag.RetrievalPlan, result domain.RetrievalResult) map[string]any {
+	ids := []string{}
+	for _, item := range result.Items {
+		ids = append(ids, item.ChunkID)
+	}
+	return map[string]any{
+		"mode": mode, "query": plan.Query, "product_id": plan.ProductID,
+		"document_title": plan.DocumentTitle, "document_id": plan.DocumentID,
+		"document_scope": result.DocumentScope, "execution_status": result.ExecutionStatus,
+		"evidence_status": result.EvidenceStatus, "channels": result.Channels, "chunk_ids": ids,
+	}
+}
 
 const knowledgeFinalRules = `资料结果与执行上限规则（服务端契约）：
 相关性、来源适用性、覆盖与事实充分性是不同结论。绑定不等于知识完整；发现资料不等于已核实。营销文案、用户评价、同品牌、同商家、相似标题、Pro 等泛词或模型常识均不能证明官方核心数、带宽或同条件跑分。读取 coverage、authority、applicability、fact_sufficiency 及部分读取标记；未核实的来源不能用于确定的官方量化比较。

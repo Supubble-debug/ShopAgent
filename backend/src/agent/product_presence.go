@@ -18,8 +18,8 @@ func productQueryFailure(purpose, kind string) toolObservation {
 	return toolObservation{Tool: toolSearchProducts, OK: false, Message: "商品查询失败，当前无法确认；不能把故障解释为没有商品", Result: map[string]any{"purpose": purpose, "execution_status": "error", "result_kind": kind, "evidence_scope": "unavailable", "platform_absence_proven": false}}
 }
 
-// Only a complete, recognizable request may choose the catalog inquiry scope.
-// Both the precheck and normal tool calls use the same recommendation pipeline.
+// Only a catalog stock or sale inquiry from the current user message can skip
+// ReAct. Open-ended shopping questions remain on the normal recommendation path.
 func (r *Runtime) currentProductInquiry(ctx context.Context, run domain.AgentRun, plan runPlan, query string) (toolObservation, bool) {
 	if plan.Route != "guide" || isToolIntent(plan.Intent) || !r.toolAllowedForPlan(ctx, plan, toolSearchProducts) || explicitDocumentTitle(query) != "" {
 		return toolObservation{}, false

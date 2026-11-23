@@ -185,6 +185,12 @@ func currentProductRecommendationObject(current, query string) string {
 	for _, prefix := range []string{"推荐", "找", "买", "要", "帮我推荐", "帮我找", "帮我买", "请推荐", "想买", "我想买"} {
 		shopping = shopping || strings.HasPrefix(opening, prefix)
 	}
+	// An open-ended "有没有" question can still bind a price to a product
+	// named in this same opening clause, using the normal source checks below.
+	question := strings.TrimSpace(strings.TrimPrefix(opening, "请问"))
+	if m := inquiryAfter.FindStringSubmatch(question); len(m) > 0 && m[0] == question && m[1] != "是否在售" {
+		shopping = shopping || openProductInquirySubject(m[2])
+	}
 	if !shopping || containsAny(opening, []string{"和", "及", "与", "、", "+", "＋", "另外", "分别", "同时"}) {
 		return ""
 	}

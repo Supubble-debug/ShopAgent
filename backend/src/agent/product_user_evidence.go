@@ -119,6 +119,25 @@ func splitPreferenceObjects(s string) []string {
 	return strings.FieldsFunc(s, func(r rune) bool { return r == '、' || r == '/' })
 }
 
+func clearsProductExclusions(text, clause string) bool {
+	switch clause {
+	case "取消之前的排除条件", "不限制品牌", "不再排除任何品牌":
+		return true
+	}
+	clause = strings.TrimSpace(strings.TrimRight(clause, "！!"))
+	switch clause {
+	case "不限品牌", "品牌不限", "什么品牌都行", "什么牌子都可以":
+		// A bare qualifier in a larger shopping request also means there is
+		// no preferred brand. Only a standalone edit clears earlier bans.
+		return clause == strings.TrimSpace(strings.TrimRight(strings.TrimSpace(text), "。！!"))
+	case "品牌不限了", "取消排除", "不用排除品牌了":
+		return preferenceModality(text) == "" && !cartAddRequest(text) &&
+			!containsAny(text, []string{"购物车", "下单", "订单", "结算", "付款", "支付"})
+	default:
+		return false
+	}
+}
+
 // Fast affirmative grammar. A miss is unknown, not evidence of no requirement;
 // unresolved language is handled by the constrained semantic path.
 func exclusionEvents(sources domain.ProductUserSources, runID string) []userExclusion {
@@ -140,7 +159,7 @@ func exclusionEvents(sources domain.ProductUserSources, runID string) []userExcl
 					continue
 				}
 				action, value = "soft_preference", m[1]
-			} else if clause == "取消之前的排除条件" || clause == "不限制品牌" || clause == "不再排除任何品牌" {
+			} else if clearsProductExclusions(text, clause) {
 				action = "clear_all"
 			} else if m := cancelExclusion.FindStringSubmatch(clause); len(m) > 0 {
 				action = "allow"
@@ -328,13 +347,23 @@ func productPreferenceTaskSources(sources domain.ProductUserSources, categories 
 	return sources
 }
 
-var inquiryAfter = regexp.MustCompile(`(?:有没有|是否有|是否在售|还有没有)\s*(.+)$`)
-var inquiryBefore = regexp.MustCompile(`^(.+?)(?:都|也)?(?:没有吗|没有么|有货吗|还在售吗|在售吗|还有吗|没有了?吗|有没有)[?？。！!]*$`)
+var inquiryAfter = regexp.MustCompile(`(还有没有|有没有|是否有|是否在售)\s*(.+)$`)
+var inquiryBefore = regexp.MustCompile(`^(.+?)(?:都|也)?(没有吗|没有么|有货吗|还在售吗|在售吗|还有吗|没有了?吗|有没有)[?？。！!]*$`)
 var inquiryChallenge = regexp.MustCompile(`^(?:也|都)?没有\s*(.+?)[?？。！!]*$`)
 var inquiryCorrection = regexp.MustCompile(`^(.+?)不是(?:也)?有\s*(.*?)的?吗[?？。！!]*$`)
 var inquiryPricePrefix = regexp.MustCompile(`^(?:预算\s*)?[¥￥]?\s*` + priceNumber + `\s*(?:元|块钱?)?\s*(?:以内|以下|之内|封顶)\s*的?\s*`)
 var inquiryPriceSuffix = regexp.MustCompile(`\s*(?:预算\s*)?[¥￥]?\s*` + priceNumber + `\s*(?:元|块钱?)?\s*(?:以内|以下|之内|封顶)\s*$`)
+var inquiryDescription = regexp.MustCompile(`(?:^(?:给|带|支持|能|可以|用于|用来).+|一点|一些|便宜|耐用|省电|便携|简单|清晰|舒服|轻|重|高|低|强|快|大|小|长|短|色)的`)
 var modelVariant = regexp.MustCompile(`(?i)^(?:pro|air|max|mini|plus|ultra)$`)
+
+func openProductInquirySubject(subject string) bool {
+	// These qualifiers ask the guide to choose among products. A price range
+	// alone can still qualify a concrete stock inquiry.
+	return containsAny(subject, []string{
+		"推荐", "适合", "好用", "性价比", "送人", "送长辈", "送爸妈", "送礼",
+		"续航", "轻薄", "降噪", "拍照", "办公", "游戏", "通勤", "类似",
+	}) || inquiryDescription.MatchString(subject)
+}
 
 func productInquiryTargets(text string) []string {
 	text = strings.TrimSpace(text)
@@ -342,10 +371,12 @@ func productInquiryTargets(text string) []string {
 		return nil
 	}
 	subject := ""
+	explicitStock := false
 	if m := inquiryAfter.FindStringSubmatch(text); len(m) > 0 {
-		subject = m[1]
+		subject, explicitStock = m[2], m[1] == "是否在售"
 	} else if m := inquiryBefore.FindStringSubmatch(text); len(m) > 0 {
 		subject = m[1]
+		explicitStock = m[2] == "有货吗" || m[2] == "在售吗" || m[2] == "还在售吗"
 	} else if m := inquiryChallenge.FindStringSubmatch(text); len(m) > 0 {
 		subject = m[1]
 	} else if m := inquiryCorrection.FindStringSubmatch(text); len(m) > 0 && (m[2] == "" || productBudgetFromText(m[2], "") != nil) {
@@ -359,6 +390,9 @@ func productInquiryTargets(text string) []string {
 		subject = strings.TrimSpace(inquiryPriceSuffix.ReplaceAllString(inquiryPricePrefix.ReplaceAllString(subject, ""), ""))
 	}
 	if subject == "" || strings.ContainsAny(subject, "，,；;\n") || len([]rune(subject)) > 256 {
+		return nil
+	}
+	if !explicitStock && openProductInquirySubject(subject) {
 		return nil
 	}
 	parts := splitPreferenceObjects(subject)

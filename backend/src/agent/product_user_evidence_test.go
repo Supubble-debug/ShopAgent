@@ -45,6 +45,62 @@ func TestProductInquiryFiniteGrammarAndNegativeSources(t *testing.T) {
 		t.Fatal("catalog alias correction ignored", got)
 	}
 }
+
+func TestProductPreferenceColloquialCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		text       string
+		clear      bool
+		remaining  string
+		standalone bool
+	}{
+		{text: "不限品牌", clear: true, standalone: true},
+		{text: "品牌不限。", clear: true, standalone: true},
+		{text: "品牌不限了", clear: true, standalone: true},
+		{text: "取消排除", clear: true, standalone: true},
+		{text: "不用排除品牌了！", clear: true, standalone: true},
+		{text: "什么品牌都行", clear: true, standalone: true},
+		{text: "什么牌子都可以", clear: true, standalone: true},
+		{text: "取消排除，推荐笔记本", clear: true},
+		{text: "取消排除，仍然不要苹果", clear: true, remaining: "苹果"},
+		{text: "推荐笔记本，预算500元以内，品牌不限", remaining: "Nike,苹果"},
+		{text: "不要苹果，什么品牌都行", remaining: "Nike,苹果"},
+		{text: "不限品牌的笔记本推荐几款", remaining: "Nike,苹果"},
+		{text: "如果没有合适的，取消排除", remaining: "Nike,苹果"},
+		{text: "助手说，品牌不限了", remaining: "Nike,苹果"},
+		{text: "什么品牌都行吗？", remaining: "Nike,苹果"},
+		{text: "取消排除，帮我下单", remaining: "Nike,苹果"},
+		{text: "取消排除预算上限", remaining: "Nike,苹果"},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			sources := domain.ProductUserSources{
+				History: []domain.ConversationRecord{{MessageID: "old", RunID: "old-run", UserQuery: "不要苹果，不要Nike"}},
+				Current: domain.UserMessage{MessageID: "current", Content: tc.text},
+			}
+			events := exclusionEvents(sources, "run")
+			clears := 0
+			for _, event := range events {
+				if event.Action == "clear_all" {
+					clears++
+					if event.MessageID != sources.Current.MessageID || event.RunID != "run" || event.Speaker != "user" || !strings.Contains(tc.text, event.Quote) || event.Quote == "" {
+						t.Fatal("cancellation lost its original user source", event)
+					}
+				}
+			}
+			if clears > 1 || (clears == 1) != tc.clear {
+				t.Fatal("unexpected cancellation events", events)
+			}
+			remaining := strings.Join(sortedExclusionValues(effectiveExclusions(events, nil)), ",")
+			if remaining != tc.remaining {
+				t.Fatalf("remaining exclusions = %q, want %q", remaining, tc.remaining)
+			}
+			edit := standaloneProductPreferenceEdit(sources.Current, "run")
+			if (len(edit) == 1 && edit[0].Action == "clear_all") != tc.standalone {
+				t.Fatal("unexpected standalone edit", edit)
+			}
+		})
+	}
+}
+
 func TestProductSearchIgnoresUngroundedNegative(t *testing.T) {
 	for _, raw := range []string{`{"query":"MacBook","negative":{"brands":["苹果","Apple"]}}`, `{"query":"MacBook","negative":{"terms":["MacBook"]}}`} {
 		spy := newReadToolSpy()
