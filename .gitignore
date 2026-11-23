@@ -1,4 +1,8 @@
 .idea/
+.local/
+.DS_Store
+/outputs/
+/docs/validation/
 node_modules/
 dist/
 .env

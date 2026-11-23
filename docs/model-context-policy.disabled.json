@@ -1,0 +1,10 @@
+{
+  "reduce_enabled": false,
+  "recover_enabled": false,
+  "trigger_ratio": 0.8,
+  "target_ratio": 0.7,
+  "recovery_ratio": 0.75,
+  "max_retries": 1,
+  "max_reduction_steps": 128,
+  "max_call_ms": 0
+}
