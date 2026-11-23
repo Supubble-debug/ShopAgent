@@ -29,17 +29,18 @@ type rerankProductEvidence struct {
 	Bytes        int                     `json:"document_bytes"`
 }
 
-func (r *Runtime) cachedProductExtraction(ctx context.Context, sources []rerankSource) (rerankExtracted, error) {
+func (r *Runtime) cachedProductExtraction(ctx context.Context, work *rerankWork, sources []rerankSource) (rerankExtracted, error) {
 	if err := ctx.Err(); err != nil {
 		return rerankExtracted{}, err
 	}
-	if !boolFromMap(r.rerankExtractionValues(ctx), "retrieval.product.rerank.extraction.enabled", true) {
+	values := r.rerankExtractionValues(ctx, work)
+	if !boolFromMap(values, "retrieval.product.rerank.extraction.enabled", true) {
 		return rerankExtracted{}, errors.New("extraction_unavailable")
 	}
 	cfg := r.llm.Config()
-	model := r.rerankExtractionModel(ctx)
+	model := r.rerankExtractionModel(ctx, work)
 	raw, _ := json.Marshal(sources)
-	key := modelbudget.Hash(string(raw) + rerankExtractionVersion + model + cfg.BaseURL + modelbudget.Hash(cfg.APIKey) + cfg.BudgetPolicy + cfg.ContextPolicy + r.rerankExtractionValues(ctx)["ai.context.policy"] + fmt.Sprint(cfg.EnableThinking) + r.rerankExtractionValues(ctx)["ai.budget.policy"] + r.rerankExtractionValues(ctx)["retrieval.product.rerank.extraction.input_tokens"])
+	key := modelbudget.Hash(string(raw) + rerankExtractionVersion + model + cfg.BaseURL + modelbudget.Hash(cfg.APIKey) + cfg.BudgetPolicy + cfg.ContextPolicy + values["ai.context.policy"] + fmt.Sprint(cfg.EnableThinking) + values["ai.budget.policy"] + values["retrieval.product.rerank.extraction.input_tokens"])
 	r.extractionMu.Lock()
 	if r.extractionCache == nil {
 		r.extractionCache = map[string]*rerankCacheEntry{}
@@ -97,7 +98,7 @@ func (r *Runtime) cachedProductExtraction(ctx context.Context, sources []rerankS
 	e := &rerankCacheEntry{ready: make(chan struct{}), used: time.Now()}
 	r.extractionCache[key] = e
 	r.extractionMu.Unlock()
-	out, err := r.extractRerankSources(ctx, sources)
+	out, err := r.extractRerankSources(ctx, work, sources)
 	// Cache selected, independently owned source text only. Do not retain a whole
 	// large backing string or all input blocks after query-independent extraction.
 	cached := out
@@ -213,8 +214,10 @@ func renderProductExtraction(p domain.ProductCard, x rerankExtracted, status str
 	}
 	return strings.Join(parts, "\n")
 }
-func (r *Runtime) prepareRerankDocuments(ctx context.Context, model, query string, products []domain.ProductCard) ([]RerankDocument, []rerankProductEvidence, error) {
-	ctx = withRerankWork(ctx, domain.AgentRun{}, r.rerankExtractionValues(ctx))
+func (r *Runtime) prepareRerankDocuments(ctx context.Context, model, query string, products []domain.ProductCard, work *rerankWork) ([]RerankDocument, []rerankProductEvidence, error) {
+	if work == nil {
+		work = r.newRerankWork(ctx, domain.AgentRun{})
+	}
 	details := map[string]domain.ProductDetail{}
 	status := "capability_unavailable_card_only"
 	if reader, ok := r.store.(interface {
@@ -297,7 +300,7 @@ func (r *Runtime) prepareRerankDocuments(ctx context.Context, model, query strin
 		}
 		i := longest
 		attempted[i] = true
-		x, err := r.cachedProductExtraction(ctx, sources[i])
+		x, err := r.cachedProductExtraction(ctx, work, sources[i])
 		reports[i].Extraction = &x.Report
 		if err != nil {
 			reports[i].Mode = "extraction_failed_raw_still_over_budget"

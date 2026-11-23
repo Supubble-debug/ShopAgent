@@ -67,7 +67,7 @@ func TestProductRequirementLiveRankingComparison(t *testing.T) {
 			if err != nil || len(before) == 0 {
 				t.Fatal("baseline provider failed", err)
 			}
-			resolved := r.resolveProductRequirements(callCtx, run, sources, "运动鞋", nil)
+			resolved := r.resolveProductRequirements(callCtx, run, sources, "运动鞋", nil, nil)
 			if len(tt.history) > 0 && resolved.Status != "resolved" {
 				t.Fatal("history projection failed", resolved.Status)
 			}

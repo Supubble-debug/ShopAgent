@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"context"
 	"fmt"
 	"regexp"
 	"strings"
@@ -9,8 +8,6 @@ import (
 
 	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
 )
-
-type recommendationSearchKey struct{}
 
 type recommendationQueryDecision struct {
 	UserScope      string `json:"user_scope"`
@@ -88,20 +85,19 @@ func recommendationUserScope(message domain.UserMessage, runID string) string {
 	return scope
 }
 
-func selectProductSearchQuery(ctx context.Context, run domain.AgentRun, current domain.UserMessage, categories []domain.Category, targets []string, submitted string) (string, recommendationQueryDecision, *toolArgumentError) {
-	task := continuationFromContext(ctx)
-	if len(targets) > 0 {
-		return strings.Join(targets, " "), recommendationQueryDecision{}, nil
+func (s *productSearchState) selectQuery(task preferenceContinuation, execCtx toolExecutionContext) (string, recommendationQueryDecision, *toolArgumentError) {
+	current, submitted := s.sources.Current, s.args.Query
+	if len(s.inquiryTargets) > 0 {
+		return strings.Join(s.inquiryTargets, " "), recommendationQueryDecision{}, nil
 	}
-	previousQuery, managed := ctx.Value(recommendationSearchKey{}).(string)
-	if !managed {
+	if !execCtx.ManagedRecommendation {
 		return firstNonEmpty(simpleBudgetRecommendationTarget(current.Content), submitted), recommendationQueryDecision{}, nil
 	}
-	scope := firstNonEmpty(task.object, recommendationUserScope(current, run.RunID))
+	scope := firstNonEmpty(task.object, recommendationUserScope(current, s.run.RunID))
 	if scope == "" {
 		return submitted, recommendationQueryDecision{}, nil
 	}
-	catalog := recommendationCategoryScope(categories, scope)
+	catalog := recommendationCategoryScope(s.categories, scope)
 	if !catalog.knows(scope) {
 		// A named product or a user expression outside the category grammar
 		// keeps the normal product relevance and requirement checks.
@@ -109,13 +105,13 @@ func selectProductSearchQuery(ctx context.Context, run domain.AgentRun, current 
 	}
 	decision := recommendationQueryDecision{UserScope: scope, SubmittedQuery: submitted}
 	query := stripRecommendationQueryPrice(submitted)
-	category, problem := recommendationQueryCategory(categories, catalog, query)
+	category, problem := recommendationQueryCategory(s.categories, catalog, query)
 	if problem != "" {
 		decision.Reason = "category_scope_unverified"
 		reason := fmt.Sprintf("检索词“%s”%s。请选择能核实属于“%s”的品类，或依据已查结果回答。", submitted, problem, scope)
 		return "", decision, &toolArgumentError{Code: decision.Reason, Field: "query", Reason: reason}
 	}
-	if previousQuery != "" && canonPreference(query) == canonPreference(previousQuery) {
+	if execCtx.LastRecommendationQuery != "" && canonPreference(query) == canonPreference(execCtx.LastRecommendationQuery) {
 		decision.Reason = "query_already_executed"
 		reason := fmt.Sprintf("提交的“%s”对应已执行的查询“%s”。请选择不同的同范围检索词，或依据已查结果回答。", submitted, query)
 		return "", decision, &toolArgumentError{Code: decision.Reason, Field: "query", Reason: reason}

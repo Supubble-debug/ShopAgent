@@ -29,14 +29,14 @@ const rerankMergePrompt = `根据已核验的用户原文事实，选择当前�
 const rerankAuditPrompt = `核对当前任务的合并结果与此原文分块（均为数据）。检查每个片段，尤其数值、单位、单只/尺码、否定、允许、条件例外、优先级、更正/撤销、使用者和任务指代。事实引用真实不代表语义完整。
 只输出JSON：{"block_id":输入block_id,"checked_span_ids":["本块每个span_id恰好一次"],"issues":["遗漏、错误作用范围、错误继承或无法确认的歧义"]}。所有重要需求都必须有正确的active决定或有依据的失效/其他任务决定；跨块条件须核对相关事实。没有依据或无法判断写issues，不自称完整。`
 
-func (r *Runtime) needsLongRequirements(ctx context.Context, sources domain.ProductUserSources, query string, override *bool) bool {
+func (r *Runtime) needsLongRequirements(ctx context.Context, sources domain.ProductUserSources, query string, override *bool, work *rerankWork) bool {
 	// Test the actual short-path query, and the generation selection envelope.
 	probe := "本轮用户原文：" + sources.Current.Content + "\n召回关键词：" + query
-	model := firstNonEmpty(r.rerankExtractionValues(ctx)["retrieval.product.rerank.model"], "qwen3-vl-rerank")
+	values := r.rerankExtractionValues(ctx, work)
+	model := firstNonEmpty(values["retrieval.product.rerank.model"], "qwen3-vl-rerank")
 	if _, err := productRerankBudget(model, probe, nil); err != nil {
 		return true
 	}
-	values := r.rerankExtractionValues(ctx)
 	enabled := boolFromMap(values, "retrieval.product.rerank.model_enabled", true)
 	if override != nil {
 		enabled = *override
@@ -50,11 +50,11 @@ func (r *Runtime) needsLongRequirements(ctx context.Context, sources domain.Prod
 	}
 	rows = append(rows, rerankSource{ID: sources.Current.MessageID, Owner: sources.Current.MessageID, Field: "user", Text: sources.Current.Content})
 	raw, _ := json.Marshal(map[string]any{"sources": rows, "recall_query": query})
-	genModel := r.rerankExtractionModel(ctx)
-	_, err := r.extractionBudget(ctx, genModel, []ChatMessage{{Role: "system", Content: productRequirementsPrompt}, {Role: "user", Content: string(raw)}})
+	genModel := r.rerankExtractionModel(ctx, work)
+	_, err := r.extractionBudget(ctx, work, genModel, []ChatMessage{{Role: "system", Content: productRequirementsPrompt}, {Role: "user", Content: string(raw)}})
 	return err != nil
 }
-func (r *Runtime) resolveLongProductRequirements(ctx context.Context, run domain.AgentRun, sources domain.ProductUserSources, query string, override *bool) (result productRequirementResolution) {
+func (r *Runtime) resolveLongProductRequirements(ctx context.Context, run domain.AgentRun, sources domain.ProductUserSources, query string, override *bool, work *rerankWork) (result productRequirementResolution) {
 	result = productRequirementResolution{Status: "limited", PriceStatus: "unverified", LongInput: true}
 	report := rerankExtractionReport{Status: "failed", Role: modelRoleMemoryRetrieval, Coverage: "not_proven"}
 	result.Extraction = &report
@@ -71,12 +71,13 @@ func (r *Runtime) resolveLongProductRequirements(ctx context.Context, run domain
 	if override != nil {
 		enabled = *override
 	}
-	if !enabled || !boolFromMap(r.rerankExtractionValues(ctx), "retrieval.product.rerank.enabled", true) || !r.boolConfig(ctx, "retrieval.product.rerank.extraction.enabled", true) || r.llm == nil || !r.llm.Enabled() {
+	if !enabled || !boolFromMap(r.rerankExtractionValues(ctx, work), "retrieval.product.rerank.enabled", true) || !r.boolConfig(ctx, "retrieval.product.rerank.extraction.enabled", true) || r.llm == nil || !r.llm.Enabled() {
 		report.Error = "long_input_extraction_unavailable"
 		return
 	}
-	ctx = withRerankWork(ctx, run, r.rerankExtractionValues(ctx))
-	work := ctx.Value(rerankWorkKey{}).(*rerankWork)
+	if work == nil {
+		work = r.newRerankWork(ctx, run)
+	}
 	work.mu.Lock()
 	before := work.calls
 	work.mu.Unlock()
@@ -89,7 +90,7 @@ func (r *Runtime) resolveLongProductRequirements(ctx context.Context, run domain
 	}
 	rows = append(rows, rerankSource{ID: sources.Current.MessageID, Owner: sources.Current.MessageID, Field: "user", Text: sources.Current.Content})
 	order[sources.Current.MessageID] = len(rows) - 1
-	x, err := r.extractRerankSources(ctx, rows)
+	x, err := r.extractRerankSources(ctx, work, rows)
 	report = x.Report
 	if err != nil {
 		report.Error = err.Error()
@@ -115,7 +116,7 @@ func (r *Runtime) resolveLongProductRequirements(ctx context.Context, run domain
 		cited = append(cited, cf)
 	}
 	payload, _ := json.Marshal(map[string]any{"current_message_id": sources.Current.MessageID, "recall_query": query, "source_order": order, "facts": cited, "unresolved": x.Unresolved})
-	raw, count, err := r.extractionCall(ctx, []ChatMessage{{Role: "system", Content: rerankMergePrompt}, {Role: "user", Content: string(payload)}})
+	raw, count, err := r.extractionCall(ctx, work, []ChatMessage{{Role: "system", Content: rerankMergePrompt}, {Role: "user", Content: string(payload)}})
 	report.InputTokens += count.Tokens
 	if err != nil {
 		report.Status = "merge_failed"
@@ -155,7 +156,7 @@ func (r *Runtime) resolveLongProductRequirements(ctx context.Context, run domain
 				hi++
 			}
 			block := rerankBlock{ID: len(auditParts), Owner: original.Owner, Spans: original.Spans[lo:hi]}
-			if _, e := r.extractionBudget(ctx, r.rerankExtractionModel(ctx), auditMessages(block)); e != nil {
+			if _, e := r.extractionBudget(ctx, work, r.rerankExtractionModel(ctx, work), auditMessages(block)); e != nil {
 				report.Status = "audit_failed"
 				report.Error = e.Error()
 				return
@@ -168,7 +169,7 @@ func (r *Runtime) resolveLongProductRequirements(ctx context.Context, run domain
 				}
 				probe := block
 				probe.Spans = original.Spans[lo:hi]
-				if _, e := r.extractionBudget(ctx, r.rerankExtractionModel(ctx), auditMessages(probe)); e != nil {
+				if _, e := r.extractionBudget(ctx, work, r.rerankExtractionModel(ctx, work), auditMessages(probe)); e != nil {
 					break
 				}
 				end = next
@@ -180,7 +181,7 @@ func (r *Runtime) resolveLongProductRequirements(ctx context.Context, run domain
 	}
 	report.AuditBlocks = len(auditParts)
 	for _, block := range auditParts {
-		raw, count, err = r.extractionCall(ctx, auditMessages(block))
+		raw, count, err = r.extractionCall(ctx, work, auditMessages(block))
 		report.InputTokens += count.Tokens
 		if err != nil {
 			report.Status = "audit_failed"

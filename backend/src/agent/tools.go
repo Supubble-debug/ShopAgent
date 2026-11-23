@@ -90,13 +90,15 @@ type toolObservation struct {
 
 type toolExecutionContext struct {
 	// Server-only retry metadata; never populated from model/business arguments.
-	OperationID          string
-	ActionRef            string
-	ExpectedAddQuantity  *int
-	TrustedDocumentTitle string
-	KnowledgeBudget      *rag.EvidenceBudget
-	AllowedAddProductIDs map[string]bool
-	Attachments          []domain.Attachment
+	OperationID             string
+	ActionRef               string
+	ExpectedAddQuantity     *int
+	TrustedDocumentTitle    string
+	KnowledgeBudget         *rag.EvidenceBudget
+	AllowedAddProductIDs    map[string]bool
+	Attachments             []domain.Attachment
+	ManagedRecommendation   bool
+	LastRecommendationQuery string
 }
 
 type imageToolSource struct {
@@ -243,7 +245,7 @@ func (r *Runtime) executeTool(ctx context.Context, run domain.AgentRun, call rea
 	case toolPlanCartUpdates:
 		observation = r.toolPlanCartUpdates(ctx, run.AccountID, call.Arguments)
 	case toolSearchProducts:
-		observation = r.toolSearchProducts(ctx, run, call.Arguments)
+		observation = r.toolSearchProductsWithContext(ctx, run, call.Arguments, execCtx)
 	case toolSearchImage:
 		observation = r.toolSearchImageProducts(ctx, run, call.Arguments, execCtx.Attachments)
 	case toolSearchKnowledge:
@@ -486,107 +488,6 @@ func fileIDFromAPIFileURL(raw string) string {
 		return rest
 	}
 	return ""
-}
-
-func (r *Runtime) toolSearchProducts(ctx context.Context, run domain.AgentRun, raw json.RawMessage) (observation toolObservation) {
-	// 工具参数校验先于商品检索。
-	ctx = withPreferenceState(ctx)
-	args, err := decodeReadToolArguments(toolSearchProducts, raw)
-	if err != nil {
-		return argumentFailure(toolSearchProducts, err)
-	}
-	categories := r.productCategoryTree(ctx)
-	sources, exclusions, negative := r.productNegative(ctx, run, categories)
-	targets := productInquiryTargets(sources.Current.Content)
-	query, selection, querySelectionErr := selectProductSearchQuery(ctx, run, sources.Current, categories, targets, args.Query)
-	var categoryScope productCategoryScope
-	searchStatus := "not_executed"
-	if selection.UserScope != "" {
-		defer func() {
-			attachRecommendationSearch(&observation, selection, categoryScope, searchStatus)
-		}()
-	}
-	if querySelectionErr != nil {
-		return argumentFailure(toolSearchProducts, querySelectionErr)
-	}
-	args.Query = query
-	// 先召回，再按当前原文执行库存查证；defer 保留各返回路径的库存证据。
-	products, queryErr := r.recallProductSearch(ctx, args.Query)
-	searchStatus = "ok"
-	if queryErr != nil && len(products) == 0 {
-		searchStatus = "error"
-		return productQueryFailure("recommendation", "query_error")
-	}
-	if queryErr != nil {
-		searchStatus = "degraded"
-	}
-	if selection.UserScope != "" {
-		categoryScope = recommendationCategoryScope(categories, selection.QueryCategory).productCategoryScope
-	} else {
-		categoryScope = productCategoryScopeForQuery(categories, args.Query)
-	}
-	currentPrice := productBudgetFromText(sources.Current.Content, sources.Current.MessageID)
-	if len(targets) > 0 {
-		stockProducts, report, err := r.applyProductSearchInventory(ctx, targets, currentPrice, products)
-		if err != nil {
-			return productQueryFailure("existence", "query_error")
-		}
-		products = stockProducts
-		defer func() {
-			observation.Result["inquiry_category_only"] = len(targets) == 1 && categoryScopeMatchesInquiry(categoryScope, targets[0])
-			attachProductInventory(&observation, report, exclusions, currentPrice)
-		}()
-	}
-
-	candidateProductIDs := productCardIDs(products)
-	overrides, namedMatches := productSelectionOverrides(sources, products, exclusions, categories)
-	namedDropped := []string{}
-	if len(overrides) != 0 {
-		ids := productCardIDs(namedMatches)
-		for _, p := range products {
-			if !containsString(ids, p.ProductID) {
-				namedDropped = append(namedDropped, p.ProductID)
-			}
-		}
-		products = namedMatches
-	}
-	// 需求继承、更正、撤销和长输入预算重试。
-	structured := normalizeProductSearchArguments(args.Constraints, negative)
-	ctx = withRerankWork(ctx, run, r.rerankExtractionValues(ctx))
-	request := productSearchRequest{run: run, args: args, userScope: selection.UserScope, sources: sources, categories: categories, exclusions: exclusions}
-	demand := r.resolveProductSearchDemand(ctx, request, products, structured, overrides, categoryScope, currentPrice, targets)
-	resolved, structured, requirements := demand.resolved, demand.structured, demand.input
-	execution := productConstraintExecution(sources, resolved, structured, exclusions)
-	unverified := unverifiedProductRequirements(sources, resolved)
-	defer func() { observation.excludedProducts = demand.dropped.excluded }()
-	effectiveIDs := []string{}
-	for _, e := range exclusions {
-		effectiveIDs = appendUnique(effectiveIDs, e.ProductIDs...)
-	}
-	diagnostics := map[string]any{"purpose": "recommendation", "requested_negative": args.Negative, "negative": structured.Negative, "negative_sources": exclusions, "constraint_status": "validated", "negative_applied": len(demand.dropped.negative) > 0, "effective_excluded_product_ids": effectiveIDs,
-		"recall_count": len(products), "evidence_scope": "bounded_recommendation_recall", "platform_absence_proven": false, "execution_status": searchStatus}
-	diagnostics["requirements"] = requirements.traceValue()
-	diagnostics["constraint_execution"] = execution
-	diagnostics["purchase_preference_overrides"] = overrides
-	diagnostics["named_selection_dropped_product_ids"] = namedDropped
-	if queryErr != nil {
-		diagnostics["query_error"] = "recall_channel_unavailable"
-	}
-	// 按品牌/商品排除、品类、价格的原顺序过滤，空结果可提前返回。
-	products, dropped, early := filterProductSearchCandidates(products, categoryScope, demand, candidateProductIDs, diagnostics, execution)
-	if early != nil {
-		return *early
-	}
-	// 重排及其备用路径之后，进行相关性判断和最终价格复核。
-	rerank := r.rerankProductsForSearch(ctx, requirements, products, structured, args.RerankModelEnabled)
-	rerankPayload := r.productSearchRerankDiagnostics(ctx, request, rerank, demand, execution, candidateProductIDs, dropped.negative)
-	relevanceStructured := structured
-	relevanceStructured.Negative = productSearchArguments{}
-	relevance := r.classifyProductSearchRelevanceWithRun(ctx, run, args.Query, rerank.Products, relevanceStructured, args.LLMFilterEnabled)
-	relevance.CandidateProductIDs = candidateProductIDs
-	relevance.DroppedProductIDs = appendUnique(relevance.DroppedProductIDs, namedDropped...)
-	relevance.DroppedProductIDs = appendUnique(relevance.DroppedProductIDs, appendUnique(appendUnique(append([]string{}, dropped.negative...), dropped.category...), dropped.price...)...)
-	return r.finishProductSearch(request, demand, unverified, diagnostics, rerankPayload, execution, relevance, dropped.negative, dropped.price)
 }
 
 func (r *Runtime) toolSearchKnowledge(ctx context.Context, raw json.RawMessage) toolObservation {
@@ -1449,7 +1350,7 @@ type productRerankScore struct {
 	Index     int
 }
 
-func (r *Runtime) rerankProductsForSearch(ctx context.Context, input productRerankInput, products []domain.ProductCard, structured productSearchStructuredArguments, modelEnabledOverride *bool) productRerankResult {
+func (r *Runtime) rerankProductsForSearch(ctx context.Context, input productRerankInput, products []domain.ProductCard, structured productSearchStructuredArguments, modelEnabledOverride *bool, work *rerankWork) productRerankResult {
 	result := productRerankResult{Products: products, InputBudgetStatus: "not_attempted"}
 	if len(products) == 0 {
 		return result
@@ -1467,7 +1368,7 @@ func (r *Runtime) rerankProductsForSearch(ctx context.Context, input productRera
 		modelEnabled = *modelEnabledOverride
 	}
 	if modelEnabled && r.llm != nil {
-		modelResult, err := r.rerankProductsByModel(ctx, input.Query, products, values)
+		modelResult, err := r.rerankProductsByModel(ctx, input.Query, products, values, work)
 		if err == nil {
 			return modelResult
 		}
@@ -1497,7 +1398,7 @@ func (r *Runtime) rerankProductsForSearch(ctx context.Context, input productRera
 	return result
 }
 
-func (r *Runtime) rerankProductsByModel(ctx context.Context, query string, products []domain.ProductCard, values map[string]string) (productRerankResult, error) {
+func (r *Runtime) rerankProductsByModel(ctx context.Context, query string, products []domain.ProductCard, values map[string]string, work *rerankWork) (productRerankResult, error) {
 	maxCandidates := intFromMap(values, "retrieval.product.rerank.max_candidates", len(products))
 	if maxCandidates <= 0 || maxCandidates > len(products) {
 		maxCandidates = len(products)
@@ -1513,7 +1414,7 @@ func (r *Runtime) rerankProductsByModel(ctx context.Context, query string, produ
 		Model:   firstNonEmpty(values["retrieval.product.rerank.model"], "qwen3-vl-rerank"),
 		TopN:    maxCandidates,
 	}
-	documents, evidence, prepErr := r.prepareRerankDocuments(ctx, config.Model, query, candidates)
+	documents, evidence, prepErr := r.prepareRerankDocuments(ctx, config.Model, query, candidates, work)
 	budgetStatus, err := productRerankBudget(config.Model, query, documents)
 	result := productRerankResult{Products: products, InputBudgetStatus: budgetStatus, Evidence: evidence, RequestBudget: productRerankBudgetDiagnostics(config.Model, query, documents)}
 	if prepErr != nil {

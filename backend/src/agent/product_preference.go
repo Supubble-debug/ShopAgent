@@ -41,23 +41,30 @@ type productPreferenceState struct {
 	resolved     bool
 	effective    []userExclusion
 }
-type preferenceStateKey struct{}
 
-func preferenceState(ctx context.Context) *productPreferenceState {
-	if s, ok := ctx.Value(preferenceStateKey{}).(*productPreferenceState); ok {
-		return s
-	}
-	if s, ok := ctx.Value(productUserKey{}).(productUserScope); ok {
-		return s.Preferences
+func preferenceState(ctx context.Context, run domain.AgentRun) *productPreferenceState {
+	if scope, ok := productUserScopeForRun(ctx, run); ok {
+		return scope.Preferences
 	}
 	return nil
 }
-func withPreferenceState(ctx context.Context) context.Context {
-	if preferenceState(ctx) != nil {
-		return ctx
-	}
-	return context.WithValue(ctx, preferenceStateKey{}, &productPreferenceState{})
+
+func (s *productPreferenceState) cachedRequirements(sources domain.ProductUserSources, query string) (productRequirementResolution, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result, ok := s.requirements[productRequirementCacheKey(sources, query)]
+	return result, ok
 }
+
+func (s *productPreferenceState) rememberRequirements(sources domain.ProductUserSources, query string, result productRequirementResolution) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.requirements == nil {
+		s.requirements = map[string]productRequirementResolution{}
+	}
+	s.requirements[productRequirementCacheKey(sources, query)] = result
+}
+
 func preferenceSignal(text string) bool {
 	return containsAny(text, []string{"不", "别", "算了", "排除", "放弃", "换掉", "放下", "略过", "跳过", "断念", "避开"})
 }
@@ -315,7 +322,7 @@ func (r *Runtime) confirmPreference(ctx context.Context, run domain.AgentRun, me
 }
 
 func (r *Runtime) productSemanticExclusions(ctx context.Context, run domain.AgentRun, sources domain.ProductUserSources, labels []string) []userExclusion {
-	state := preferenceState(ctx)
+	state := preferenceState(ctx, run)
 	if state == nil {
 		state = &productPreferenceState{}
 	}

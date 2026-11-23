@@ -112,7 +112,7 @@ func TestProductSearchRerankPrioritizesStructuredConstraints(t *testing.T) {
 			Brands:     []string{"华为"},
 			Categories: []string{"笔记本电脑"},
 		},
-	}, nil)
+	}, nil, nil)
 	if len(result.Products) != 2 {
 		t.Fatalf("products len = %d, want 2", len(result.Products))
 	}

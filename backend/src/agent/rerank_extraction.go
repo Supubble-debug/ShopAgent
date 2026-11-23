@@ -83,7 +83,6 @@ type rerankWork struct {
 	timeout  time.Duration
 	run      domain.AgentRun
 }
-type rerankWorkKey struct{}
 
 func boundedRerankInt(v map[string]string, key string, def, lo, hi int) int {
 	n := intFromMap(v, "retrieval.product.rerank.extraction."+key, def)
@@ -95,25 +94,30 @@ func boundedRerankInt(v map[string]string, key string, def, lo, hi int) int {
 	}
 	return n
 }
-func withRerankWork(ctx context.Context, run domain.AgentRun, values map[string]string) context.Context {
-	if _, ok := ctx.Value(rerankWorkKey{}).(*rerankWork); ok {
-		return ctx
+func (r *Runtime) newRerankWork(ctx context.Context, run domain.AgentRun) *rerankWork {
+	values := r.rerankExtractionValues(ctx, nil)
+	return &rerankWork{
+		values:   values,
+		started:  time.Now(),
+		maxCalls: boundedRerankInt(values, "max_calls", 24, 1, 64),
+		timeout:  time.Duration(boundedRerankInt(values, "timeout_ms", 25000, 100, 120000)) * time.Millisecond,
+		run:      run,
 	}
-	return context.WithValue(ctx, rerankWorkKey{}, &rerankWork{values: values, started: time.Now(), maxCalls: boundedRerankInt(values, "max_calls", 24, 1, 64), timeout: time.Duration(boundedRerankInt(values, "timeout_ms", 25000, 100, 120000)) * time.Millisecond, run: run})
 }
 
-func (r *Runtime) rerankExtractionValues(ctx context.Context) map[string]string {
-	if w, ok := ctx.Value(rerankWorkKey{}).(*rerankWork); ok {
-		return w.values
+func (r *Runtime) rerankExtractionValues(ctx context.Context, work *rerankWork) map[string]string {
+	if work != nil {
+		return work.values
 	}
 	if r.configs == nil {
 		return map[string]string{}
 	}
 	return r.configs.GetMap(ctx)
 }
-func (r *Runtime) rerankExtractionModel(ctx context.Context) string {
-	v := r.rerankExtractionValues(ctx)
-	return firstNonEmpty(v["ai.model.memory_retrieval"], v["agent.model.memory_retrieval"], r.llm.SmallModel())
+
+func (r *Runtime) rerankExtractionModel(ctx context.Context, work *rerankWork) string {
+	values := r.rerankExtractionValues(ctx, work)
+	return firstNonEmpty(values["ai.model.memory_retrieval"], values["agent.model.memory_retrieval"], r.llm.SmallModel())
 }
 
 var rerankCritical = regexp.MustCompile(`[0-9]|[零〇一二两三四五六七八九十百千万]+(?:元|步|克|码|件)|不|勿|禁|仅|单只|每只|一双|风险|注意|前提|限制|除非|如果|否则|但是|允许|接受|可以|优先|取消|更正|改成|改为|撤销|不限|父亲|自己|给我|给他|必须`)
@@ -167,9 +171,9 @@ func strictRerankJSON(raw string, dst any) error {
 	}
 	return nil
 }
-func (r *Runtime) extractionBudget(ctx context.Context, model string, messages []ChatMessage) (modelbudget.Count, error) {
+func (r *Runtime) extractionBudget(ctx context.Context, work *rerankWork, model string, messages []ChatMessage) (modelbudget.Count, error) {
 	cfg := r.llm.Config()
-	values := r.rerankExtractionValues(ctx)
+	values := r.rerankExtractionValues(ctx, work)
 	raw := firstNonEmpty(values["ai.budget.policy"], cfg.BudgetPolicy)
 	body := map[string]any{"model": model, "messages": messages, "temperature": 0, "enable_thinking": cfg.EnableThinking, "response_format": map[string]string{"type": "json_object"}}
 	payload, _ := json.Marshal(body)
@@ -187,16 +191,13 @@ func (r *Runtime) extractionBudget(ctx context.Context, model string, messages [
 	}
 	return report.Count, nil
 }
-func (r *Runtime) extractionCall(ctx context.Context, messages []ChatMessage) (string, modelbudget.Count, error) {
+func (r *Runtime) extractionCall(ctx context.Context, work *rerankWork, messages []ChatMessage) (string, modelbudget.Count, error) {
 	var count modelbudget.Count
-	if r.llm == nil || !r.llm.Enabled() || !boolFromMap(r.rerankExtractionValues(ctx), "retrieval.product.rerank.extraction.enabled", true) {
+	if r.llm == nil || !r.llm.Enabled() || !boolFromMap(r.rerankExtractionValues(ctx, work), "retrieval.product.rerank.extraction.enabled", true) {
 		return "", count, errors.New("extraction_unavailable")
 	}
-	values := r.rerankExtractionValues(ctx)
-	ctx = withRerankWork(ctx, domain.AgentRun{}, values)
-	work := ctx.Value(rerankWorkKey{}).(*rerankWork)
-	model := r.rerankExtractionModel(ctx)
-	count, err := r.extractionBudget(ctx, model, messages)
+	model := r.rerankExtractionModel(ctx, work)
+	count, err := r.extractionBudget(ctx, work, model, messages)
 	if err != nil {
 		return "", count, err
 	}
@@ -252,7 +253,7 @@ func rerankBlockMessages(b rerankBlock) []ChatMessage {
 	return []ChatMessage{{Role: "system", Content: rerankExtractPrompt}, {Role: "user", Content: string(raw)}}
 }
 
-func (r *Runtime) extractRerankSources(ctx context.Context, sources []rerankSource) (out rerankExtracted, err error) {
+func (r *Runtime) extractRerankSources(ctx context.Context, work *rerankWork, sources []rerankSource) (out rerankExtracted, err error) {
 	out.Spans = map[string]rerankSpan{}
 	out.Report = rerankExtractionReport{Status: "failed", Role: modelRoleMemoryRetrieval, Coverage: "not_proven"}
 	out.Report.TotalSources = len(sources)
@@ -262,12 +263,13 @@ func (r *Runtime) extractRerankSources(ctx context.Context, sources []rerankSour
 		}
 	}
 	started := time.Now()
-	ctx = withRerankWork(ctx, domain.AgentRun{}, r.rerankExtractionValues(ctx))
-	work := ctx.Value(rerankWorkKey{}).(*rerankWork)
+	if work == nil {
+		work = r.newRerankWork(ctx, domain.AgentRun{})
+	}
 	work.mu.Lock()
 	before := work.calls
 	work.mu.Unlock()
-	model := r.rerankExtractionModel(ctx)
+	model := r.rerankExtractionModel(ctx, work)
 	out.Report.Model = model
 	defer func() {
 		out.Report.DurationMS = time.Since(started).Milliseconds()
@@ -309,7 +311,7 @@ func (r *Runtime) extractRerankSources(ctx context.Context, sources []rerankSour
 				hi++
 			}
 			block := rerankBlock{ID: len(out.Blocks), Owner: src.Owner, Spans: spans[lo:hi]}
-			count, e := r.extractionBudget(ctx, model, rerankBlockMessages(block))
+			count, e := r.extractionBudget(ctx, work, model, rerankBlockMessages(block))
 			if e != nil {
 				return out, e
 			}
@@ -321,7 +323,7 @@ func (r *Runtime) extractRerankSources(ctx context.Context, sources []rerankSour
 				}
 				probe := block
 				probe.Spans = spans[lo:h]
-				c, e := r.extractionBudget(ctx, model, rerankBlockMessages(probe))
+				c, e := r.extractionBudget(ctx, work, model, rerankBlockMessages(probe))
 				if e != nil {
 					break
 				}
@@ -344,7 +346,7 @@ func (r *Runtime) extractRerankSources(ctx context.Context, sources []rerankSour
 						}
 					}
 					combined.Spans = unique
-					if _, e := r.extractionBudget(ctx, model, rerankBlockMessages(combined)); e == nil {
+					if _, e := r.extractionBudget(ctx, work, model, rerankBlockMessages(combined)); e == nil {
 						out.Blocks[len(out.Blocks)-1] = combined
 						coalesced = true
 					}
@@ -360,7 +362,7 @@ func (r *Runtime) extractRerankSources(ctx context.Context, sources []rerankSour
 	}
 	out.Report.InputTokens = 0
 	for _, b := range out.Blocks {
-		c, _ := r.extractionBudget(ctx, model, rerankBlockMessages(b))
+		c, _ := r.extractionBudget(ctx, work, model, rerankBlockMessages(b))
 		out.Report.InputTokens += c.Tokens
 		out.Report.InputMethod = c.Method
 	}
@@ -374,7 +376,7 @@ func (r *Runtime) extractRerankSources(ctx context.Context, sources []rerankSour
 		if e := ctx.Err(); e != nil {
 			return out, e
 		}
-		raw, _, e := r.extractionCall(ctx, rerankBlockMessages(block))
+		raw, _, e := r.extractionCall(ctx, work, rerankBlockMessages(block))
 		if e != nil {
 			return out, e
 		}

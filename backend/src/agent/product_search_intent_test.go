@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -35,10 +34,9 @@ func TestUnifiedProductSearchPriceAndRerank(t *testing.T) {
 				history = append(history, domain.ConversationRecord{MessageID: "old", UserQuery: "推荐运动鞋，预算800元以内"})
 			}
 			ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: text}, history)
-			if strings.HasPrefix(text, "推荐") {
-				ctx = context.WithValue(ctx, recommendationSearchKey{}, "")
-			}
-			obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","llm_filter_enabled":false}`)
+			obs := r.executeTool(ctx, run, reactAction{Tool: toolSearchProducts, Arguments: json.RawMessage(`{"query":"运动鞋","llm_filter_enabled":false}`)}, toolExecutionContext{
+				ManagedRecommendation: strings.HasPrefix(text, "推荐"),
+			})
 			if !obs.OK || s.searchQuery != query || s.calls[toolSearchProducts] != 1 || len(*requests) != 1 || strings.Join(obs.ProductIDs, ",") != "within" {
 				t.Fatal(s.searchQuery, s.calls, observationForModel(obs))
 			}

@@ -193,14 +193,13 @@ func TestRerankLongProductScopeTailAndCache(t *testing.T) {
 		}
 	}
 	// Same sources, different query: cached extraction, no new model calls.
-	ctx := withRerankWork(t.Context(), run, r.configs.GetMap(t.Context()))
-	x, err := r.cachedProductExtraction(ctx, productEvidenceSources(card, &d))
+	x, err := r.cachedProductExtraction(t.Context(), r.newRerankWork(t.Context(), run), productEvidenceSources(card, &d))
 	if err != nil || !x.Report.CacheHit || rec.calls.Load() != calls {
 		t.Fatal(err, x.Report)
 	}
 	d.Description += "新增尾部限制：不用于越野。"
 	spy.rows[0] = d
-	ctx = withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: "运动鞋"}, nil)
+	ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: "运动鞋"}, nil)
 	rerankSearch(r, ctx, run, `{"query":"运动鞋","llm_filter_enabled":false}`)
 	if rec.calls.Load() <= calls || !strings.Contains((*rec.requests)[2].Input.Documents[0], "不用于越野") {
 		t.Fatal("stale cache")
@@ -355,7 +354,8 @@ func TestRerankExtractionFailuresAndLimits(t *testing.T) {
 	for _, mode := range []string{"forged", "omitted", "wrong_owner", "invalid_json", "unavailable", "budget", "call_limit", "canceled", "deadline", "model_failure"} {
 		t.Run(mode, func(t *testing.T) {
 			r, _, run, rec := newExtractionRecorder(t)
-			ctx := withRerankWork(t.Context(), run, r.configs.GetMap(t.Context()))
+			ctx := t.Context()
+			work := r.newRerankWork(ctx, run)
 			src := []rerankSource{{ID: "p/description", Owner: "p", Field: "description", Text: "单只42码185g。尾部不适合通勤走长路。"}}
 			switch mode {
 			case "forged":
@@ -371,13 +371,13 @@ func TestRerankExtractionFailuresAndLimits(t *testing.T) {
 				return
 			case "unavailable":
 				setReadConfig(t, r, "retrieval.product.rerank.extraction.enabled", "false")
-				ctx = withRerankWork(t.Context(), run, r.configs.GetMap(t.Context()))
+				work = r.newRerankWork(ctx, run)
 			case "budget":
 				setReadConfig(t, r, "retrieval.product.rerank.extraction.input_tokens", "6000")
-				ctx = withRerankWork(t.Context(), run, r.configs.GetMap(t.Context()))
+				work = r.newRerankWork(ctx, run)
 				src[0].Text = strings.Repeat("单只42码185g", 200)
 			case "call_limit":
-				ctx.Value(rerankWorkKey{}).(*rerankWork).maxCalls = 0
+				work.maxCalls = 0
 			case "canceled":
 				c, cancel := context.WithCancel(ctx)
 				cancel()
@@ -389,7 +389,7 @@ func TestRerankExtractionFailuresAndLimits(t *testing.T) {
 			case "model_failure":
 				rec.failure = true
 			}
-			out, err := r.extractRerankSources(ctx, src)
+			out, err := r.extractRerankSources(ctx, work, src)
 			if err == nil || out.Report.Status == "source_verified" {
 				t.Fatal(mode, err, out.Report)
 			}
@@ -405,7 +405,7 @@ func TestRerankExtractionCacheConcurrencyAndConfigIsolation(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := r.cachedProductExtraction(withRerankWork(t.Context(), run, r.configs.GetMap(t.Context())), src)
+			_, err := r.cachedProductExtraction(t.Context(), r.newRerankWork(t.Context(), run), src)
 			errs <- err
 		}()
 	}
@@ -420,7 +420,7 @@ func TestRerankExtractionCacheConcurrencyAndConfigIsolation(t *testing.T) {
 		t.Fatal("not singleflight", rec.calls.Load())
 	}
 	setReadConfig(t, r, "ai.model.memory_retrieval", "changed-model")
-	_, err := r.cachedProductExtraction(withRerankWork(t.Context(), run, r.configs.GetMap(t.Context())), src)
+	_, err := r.cachedProductExtraction(t.Context(), r.newRerankWork(t.Context(), run), src)
 	if err != nil || rec.calls.Load() != 2 {
 		t.Fatal("model config not isolated", err, rec.calls.Load())
 	}
@@ -527,8 +527,8 @@ func TestRerankActualMalformedJSONTimeoutAndCacheWaitCancel(t *testing.T) {
 				return nil, req.Context().Err()
 			})
 			setReadConfig(t, r, "retrieval.product.rerank.extraction.timeout_ms", "100")
-			ctx := withRerankWork(t.Context(), run, r.configs.GetMap(t.Context()))
-			x, err := r.extractRerankSources(ctx, []rerankSource{{ID: "p", Owner: "p", Text: "单只42码185g。"}})
+			ctx := t.Context()
+			x, err := r.extractRerankSources(ctx, r.newRerankWork(ctx, run), []rerankSource{{ID: "p", Owner: "p", Text: "单只42码185g。"}})
 			if err == nil || x.Report.Status == "source_verified" {
 				t.Fatal(err, x.Report)
 			}
@@ -546,12 +546,12 @@ func TestRerankActualMalformedJSONTimeoutAndCacheWaitCancel(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		r.cachedProductExtraction(withRerankWork(t.Context(), run, r.configs.GetMap(t.Context())), sources)
+		r.cachedProductExtraction(t.Context(), r.newRerankWork(t.Context(), run), sources)
 	}()
 	<-entered
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := r.cachedProductExtraction(ctx, sources); !errors.Is(err, context.Canceled) {
+	if _, err := r.cachedProductExtraction(ctx, nil, sources); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	close(release)
@@ -618,7 +618,7 @@ func TestRerankCoreFieldsCannotBeDiscardedByExtraction(t *testing.T) {
 	r, _, run, rec := newExtractionRecorder(t)
 	rec.transform = func(o rerankBlockOutput) rerankBlockOutput { o.Facts = nil; return o }
 	for _, field := range []string{"name", "brand", "category", "merchant"} {
-		out, err := r.extractRerankSources(withRerankWork(t.Context(), run, r.configs.GetMap(t.Context())), []rerankSource{{ID: "p/" + field, Owner: "p", Field: field, Text: "基础商品字段"}})
+		out, err := r.extractRerankSources(t.Context(), r.newRerankWork(t.Context(), run), []rerankSource{{ID: "p/" + field, Owner: "p", Field: field, Text: "基础商品字段"}})
 		if err == nil || out.Report.Status == "source_verified" {
 			t.Fatal("base field dropped", field, out.Report)
 		}

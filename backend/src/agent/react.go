@@ -43,7 +43,7 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 	// 1. ReAct 决策循环：让模型决定调用哪些工具或 skill；
 	// 2. 工具执行与 observation 回填：把检索、购物车、订单等结果写回上下文；
 	// 3. 最终输出：<final> 正文实时发送，推荐结果的排除说明附在末尾。
-	ctx = withPreferenceState(ctx)
+	ctx = withProductPreferenceState(ctx, run)
 	protectRecommendations := plan.Route == "guide" && !isToolIntent(plan.Intent)
 	defer func() {
 		if protectRecommendations && runErr == nil {
@@ -294,16 +294,14 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 		}
 		// 真正执行工具。executeTool 内部会根据 tool 名走商品检索、知识检索、购物车、
 		// 订单等后端能力，并统一返回 toolObservation。
-		toolCtx := ctx
-		if manageRecommendation && action.Tool == toolSearchProducts {
-			toolCtx = context.WithValue(ctx, recommendationSearchKey{}, lastRecommendationQuery)
-		}
-		observation := r.executeTool(toolCtx, run, action, toolExecutionContext{
-			AllowedAddProductIDs: allowedAddProductIDs,
-			ExpectedAddQuantity:  expectedAddQuantity,
-			TrustedDocumentTitle: documentTitle,
-			KnowledgeBudget:      knowledgeBudget,
-			Attachments:          attachments,
+		observation := r.executeTool(ctx, run, action, toolExecutionContext{
+			AllowedAddProductIDs:    allowedAddProductIDs,
+			ExpectedAddQuantity:     expectedAddQuantity,
+			TrustedDocumentTitle:    documentTitle,
+			KnowledgeBudget:         knowledgeBudget,
+			Attachments:             attachments,
+			ManagedRecommendation:   manageRecommendation,
+			LastRecommendationQuery: lastRecommendationQuery,
 		})
 		if action.Tool == toolSearchProducts && (observation.OK || (observation.Error == nil && observation.Result["execution_status"] == "error")) {
 			searchProductCalls++

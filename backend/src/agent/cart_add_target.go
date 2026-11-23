@@ -228,7 +228,7 @@ func (r *Runtime) cartContinuation(ctx context.Context, run domain.AgentRun, q s
 	hint := sourceHint.History[len(sourceHint.History)-1]
 	answerHint := hint.FinalAnswer
 	if answerHint == "" {
-		if scope, ok := ctx.Value(productUserKey{}).(productUserScope); ok && scope.RunID == run.RunID && scope.AccountID == run.AccountID {
+		if scope, ok := productUserScopeForRun(ctx, run); ok && scope.hasSources {
 			return false
 		}
 		previous, ok := r.store.GetAgentRun(ctx, run.AccountID, hint.RunID)

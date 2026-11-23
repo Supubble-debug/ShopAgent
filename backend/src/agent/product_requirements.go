@@ -54,31 +54,23 @@ const productRequirementsPrompt = `你是电商选购任务的有效需求选择
 4. quote必须是输入中指定消息的连续原文，保留否定、比较符、近似措辞、条件与例外。budget片段必须包含预算含义、数字及完整限定，不得从“如果更好可以超过500”仅截取“500”。同一片段可以覆盖多个相关要求，但不重复。
 5. field用于识别被更正的属性。budget、color、brand的当前更正优先，保留当前的完整范围或多选表达。不得按固定项数丢弃要求。返回resolved表示任务和所选来源明确，不代表商品满足要求。`
 
-func (r *Runtime) resolveProductRequirements(ctx context.Context, run domain.AgentRun, sources domain.ProductUserSources, query string, modelOverride *bool) productRequirementResolution {
+func (r *Runtime) resolveProductRequirements(ctx context.Context, run domain.AgentRun, sources domain.ProductUserSources, query string, modelOverride *bool, work *rerankWork) productRequirementResolution {
 	result := productRequirementResolution{Status: "current_only", PriceStatus: "not_provided"}
 	if validatePreferenceSources(run, sources) != nil || sources.Current.MessageID == "" {
 		result.Status = "source_unavailable"
 		result.PriceStatus = "source_unavailable"
 		return result
 	}
-	if r.configs != nil && r.llm != nil && r.needsLongRequirements(ctx, sources, query, modelOverride) {
-		state := preferenceState(ctx)
+	if r.configs != nil && r.llm != nil && r.needsLongRequirements(ctx, sources, query, modelOverride, work) {
+		state := preferenceState(ctx, run)
 		if state != nil {
-			state.mu.Lock()
-			cached, ok := state.requirements[productRequirementCacheKey(sources, query)]
-			state.mu.Unlock()
-			if ok {
+			if cached, ok := state.cachedRequirements(sources, query); ok {
 				return cached
 			}
 		}
-		result = r.resolveLongProductRequirements(ctx, run, sources, query, modelOverride)
+		result = r.resolveLongProductRequirements(ctx, run, sources, query, modelOverride, work)
 		if state != nil {
-			state.mu.Lock()
-			if state.requirements == nil {
-				state.requirements = map[string]productRequirementResolution{}
-			}
-			state.requirements[productRequirementCacheKey(sources, query)] = result
-			state.mu.Unlock()
+			state.rememberRequirements(sources, query, result)
 		}
 		return result
 	}
@@ -117,14 +109,11 @@ func (r *Runtime) resolveProductRequirements(ctx context.Context, run domain.Age
 		result.Status = "history_unresolved"
 		return result
 	}
-	state := preferenceState(ctx)
+	state := preferenceState(ctx, run)
 	if state != nil {
-		state.mu.Lock()
-		if cached, ok := state.requirements[productRequirementCacheKey(sources, query)]; ok {
-			state.mu.Unlock()
+		if cached, ok := state.cachedRequirements(sources, query); ok {
 			return cached
 		}
-		state.mu.Unlock()
 	}
 	result.Status = "history_unresolved"
 	if r.llm != nil && r.llm.Enabled() {
@@ -140,7 +129,7 @@ func (r *Runtime) resolveProductRequirements(ctx context.Context, run domain.Age
 		body, _ := json.Marshal(input)
 		// Keep all sources intact; the normal model budget also applies. No tail
 		// clipping and no unbounded retries if this projection cannot be made.
-		if _, budgetErr := r.extractionBudget(ctx, r.modelForRole(ctx, modelRoleMemoryRetrieval, r.llm.SmallModel()), []ChatMessage{{Role: "system", Content: productRequirementsPrompt}, {Role: "user", Content: string(body)}}); budgetErr == nil {
+		if _, budgetErr := r.extractionBudget(ctx, work, r.modelForRole(ctx, modelRoleMemoryRetrieval, r.llm.SmallModel()), []ChatMessage{{Role: "system", Content: productRequirementsPrompt}, {Role: "user", Content: string(body)}}); budgetErr == nil {
 			messages := []ChatMessage{{Role: "system", Content: productRequirementsPrompt}, {Role: "user", Content: string(body)}}
 			model := r.modelForRole(ctx, modelRoleMemoryRetrieval, r.llm.SmallModel())
 			callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -173,12 +162,7 @@ func (r *Runtime) resolveProductRequirements(ctx context.Context, run domain.Age
 		}
 	}
 	if state != nil {
-		state.mu.Lock()
-		if state.requirements == nil {
-			state.requirements = map[string]productRequirementResolution{}
-		}
-		state.requirements[productRequirementCacheKey(sources, query)] = result
-		state.mu.Unlock()
+		state.rememberRequirements(sources, query, result)
 	}
 	return result
 }
@@ -779,23 +763,6 @@ func productMoneyCents(text string) (int64, error) {
 		fraction, _ = strconv.ParseInt(frac, 10, 64)
 	}
 	return whole*100 + fraction, nil
-}
-
-func filterProductsByPrice(products []domain.ProductCard, budget *productPriceConstraint) ([]domain.ProductCard, []string) {
-	if budget == nil {
-		return products, nil
-	}
-	allowed := make([]domain.ProductCard, 0, len(products))
-	dropped := []string{}
-	for _, p := range products {
-		price, err := productMoneyCents(p.Price)
-		if err != nil || budget.MinCents != nil && price < *budget.MinCents || budget.MaxCents != nil && price > *budget.MaxCents {
-			dropped = append(dropped, p.ProductID)
-			continue
-		}
-		allowed = append(allowed, p)
-	}
-	return allowed, dropped
 }
 
 func productPriceDescription(budget *productPriceConstraint) string {

@@ -18,6 +18,7 @@ type productUserScope struct {
 	AccountID, RunID string
 	Sources          domain.ProductUserSources
 	Preferences      *productPreferenceState
+	hasSources       bool
 }
 type userExclusion struct {
 	ProductIDs         []string `json:"product_ids,omitempty"`
@@ -50,10 +51,36 @@ func withProductUserSources(ctx context.Context, run domain.AgentRun, message do
 			history[i].SessionID = run.SessionID
 		}
 	}
-	return context.WithValue(ctx, productUserKey{}, productUserScope{AccountID: run.AccountID, RunID: run.RunID, Sources: domain.ProductUserSources{Current: message, History: history}, Preferences: &productPreferenceState{}})
+	return context.WithValue(ctx, productUserKey{}, productUserScope{
+		AccountID:   run.AccountID,
+		RunID:       run.RunID,
+		Sources:     domain.ProductUserSources{Current: message, History: history},
+		Preferences: &productPreferenceState{},
+		hasSources:  true,
+	})
 }
+
+func productUserScopeForRun(ctx context.Context, run domain.AgentRun) (productUserScope, bool) {
+	scope, ok := ctx.Value(productUserKey{}).(productUserScope)
+	return scope, ok && scope.AccountID == run.AccountID && scope.RunID == run.RunID
+}
+
+// Direct search and ReAct callers can share a run's cache while still reading
+// original messages through the store fallback if sources were not supplied.
+func withProductPreferenceState(ctx context.Context, run domain.AgentRun) context.Context {
+	scope, ok := productUserScopeForRun(ctx, run)
+	if !ok {
+		scope = productUserScope{AccountID: run.AccountID, RunID: run.RunID}
+	}
+	if scope.Preferences != nil {
+		return ctx
+	}
+	scope.Preferences = &productPreferenceState{}
+	return context.WithValue(ctx, productUserKey{}, scope)
+}
+
 func (r *Runtime) productUserSources(ctx context.Context, run domain.AgentRun) (domain.ProductUserSources, error) {
-	if scope, ok := ctx.Value(productUserKey{}).(productUserScope); ok && scope.AccountID == run.AccountID && scope.RunID == run.RunID {
+	if scope, ok := productUserScopeForRun(ctx, run); ok && scope.hasSources {
 		return scope.Sources, validatePreferenceSources(run, scope.Sources)
 	}
 	if reader, ok := r.store.(interface {

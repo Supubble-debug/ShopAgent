@@ -35,7 +35,7 @@ func TestProductPreferenceSourcesCatalogAndFilteringMySQL(t *testing.T) {
 	r.llm = NewLLMClient(r.baseConfig.Models)
 	calls := 0
 	preferenceModel(t, r, "exclude", "air", nil, &calls)
-	ctx := withPreferenceState(t.Context())
+	ctx := withProductPreferenceState(t.Context(), run)
 	for _, negative := range []string{`,"negative":{"terms":["Air"]}`, ``} {
 		observation := r.toolSearchProducts(ctx, run, json.RawMessage(`{"query":"MacBook","llm_filter_enabled":false,"rerank_model_enabled":false`+negative+`}`))
 		if !observation.OK || containsString(observation.ProductIDs, "p_inquiry_air") || !containsString(observation.ProductIDs, "p_inquiry_pro") || !containsString(observation.DroppedProductIDs, "p_inquiry_air") {

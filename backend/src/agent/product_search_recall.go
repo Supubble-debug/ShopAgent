@@ -7,6 +7,47 @@ import (
 	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
 )
 
+func (r *Runtime) recallProductSearchCandidates(ctx context.Context, s *productSearchState, execCtx toolExecutionContext) *toolObservation {
+	s.categories = r.productCategoryTree(ctx)
+	s.sources, s.exclusions, s.negative = r.productNegative(ctx, s.run, s.categories)
+	s.inquiryTargets = productInquiryTargets(s.sources.Current.Content)
+	query, selection, selectionErr := s.selectQuery(continuationFromContext(ctx), execCtx)
+	s.selection = selection
+	if selectionErr != nil {
+		failure := argumentFailure(toolSearchProducts, selectionErr)
+		return &failure
+	}
+	s.args.Query = query
+	products, queryErr := r.recallProductSearch(ctx, query)
+	s.searchStatus = "ok"
+	if queryErr != nil && len(products) == 0 {
+		s.searchStatus = "error"
+		failure := productQueryFailure("recommendation", "query_error")
+		return &failure
+	}
+	if queryErr != nil {
+		s.searchStatus = "degraded"
+	}
+	if selection.UserScope != "" {
+		s.categoryScope = recommendationCategoryScope(s.categories, selection.QueryCategory).productCategoryScope
+	} else {
+		s.categoryScope = productCategoryScopeForQuery(s.categories, query)
+	}
+	s.currentPrice = productBudgetFromText(s.sources.Current.Content, s.sources.Current.MessageID)
+	if len(s.inquiryTargets) > 0 {
+		stockProducts, report, err := r.applyProductSearchInventory(ctx, s.inquiryTargets, s.currentPrice, products)
+		if err != nil {
+			failure := productQueryFailure("existence", "query_error")
+			return &failure
+		}
+		products = stockProducts
+		s.inventory = &report
+	}
+	s.candidates = products
+	s.candidateIDs = productCardIDs(products)
+	return nil
+}
+
 // recallProductSearch keeps checked-query and legacy-store fallback behavior.
 func (r *Runtime) recallProductSearch(ctx context.Context, query string) ([]domain.ProductCard, error) {
 	configValues := map[string]string{}
@@ -27,7 +68,6 @@ func (r *Runtime) recallProductSearch(ctx context.Context, query string) ([]doma
 }
 
 // applyProductSearchInventory reconciles recalled candidates with current stock.
-// The caller attaches the report with its original deferred return handling.
 func (r *Runtime) applyProductSearchInventory(ctx context.Context, targets []string, currentPrice *productPriceConstraint, products []domain.ProductCard) ([]domain.ProductCard, domain.ProductPresenceReport, error) {
 	report, err := r.productSearchInventory(ctx, targets, currentPrice, productCardIDs(products))
 	if err != nil {
