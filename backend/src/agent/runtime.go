@@ -23,6 +23,7 @@ import (
 
 type Runtime struct {
 	store      store.Store
+	storeDeps  *runtimeStoreDeps
 	configs    configcenter.Center
 	logger     *slog.Logger
 	llm        *LLMClient
@@ -37,8 +38,15 @@ type Runtime struct {
 	configNext      time.Time
 }
 
-func NewRuntime(store store.Store, configs configcenter.Center, logger *slog.Logger, config RuntimeConfig) *Runtime {
-	return &Runtime{store: store, configs: configs, logger: logger, llm: NewLLMClient(config.Models), baseConfig: config}
+func NewRuntime(s store.Store, configs configcenter.Center, logger *slog.Logger, config RuntimeConfig) *Runtime {
+	return &Runtime{
+		store:      s,
+		storeDeps:  bindRuntimeStoreDeps(s),
+		configs:    configs,
+		logger:     logger,
+		llm:        NewLLMClient(config.Models),
+		baseConfig: config,
+	}
 }
 
 func (r *Runtime) ClassifyIntent(ctx context.Context, query string) string {

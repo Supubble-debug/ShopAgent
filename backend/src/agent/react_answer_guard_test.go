@@ -56,7 +56,7 @@ func TestReactAnswerGuardPreservesProseAfterEmptyFirstSearchOutsideFixedScope(t 
 			},
 		},
 	}
-	r.store = spy
+	r.replaceStoreForTest(spy)
 	steps := 0
 	r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 		steps++
@@ -133,7 +133,7 @@ func TestReactAnswerGuardPreservesProseAndAppendsExclusionNoticeWithCardWhitelis
 			{CategoryID: "accessories", Name: "手机配件"},
 		},
 	}
-	r.store = spy
+	r.replaceStoreForTest(spy)
 	steps := 0
 	r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 		steps++
@@ -207,7 +207,7 @@ func TestReactAnswerGuardPreservesProseAndAppendsExclusionNoticeWithCardWhitelis
 
 func TestReactDoesNotAppendDuplicateExclusionNotice(t *testing.T) {
 	r, base, run, _ := rerankInputFixture(t)
-	r.store = &answerGuardRecallSpy{
+	r.replaceStoreForTest(&answerGuardRecallSpy{
 		readToolSpy: base,
 		brands:      []string{"Apple 苹果"},
 		recall: map[string][]domain.ProductCard{
@@ -216,7 +216,7 @@ func TestReactDoesNotAppendDuplicateExclusionNotice(t *testing.T) {
 				{ProductID: "p_other", Name: "华为手机", Brand: "华为", Price: "3999.00"},
 			},
 		},
-	}
+	})
 	steps := 0
 	const modelText = "可以看看这款华为手机。\n\n以下商品因您的选购条件未列入主推：\n- 苹果手机，标价 ¥4999.00（此前提出的“不要苹果”）"
 	r.llm.http.Transport = writeToolRoundTripper(func(*http.Request) (*http.Response, error) {
@@ -253,7 +253,7 @@ func TestReactKeepsModelAnswerWhenProductSearchIsEmpty(t *testing.T) {
 	} {
 		t.Run(tc.kind+"_"+tc.search, func(t *testing.T) {
 			r, base, run, _ := rerankInputFixture(t)
-			r.store = &answerGuardRecallSpy{readToolSpy: base, recall: map[string][]domain.ProductCard{tc.search: tc.products}}
+			r.replaceStoreForTest(&answerGuardRecallSpy{readToolSpy: base, recall: map[string][]domain.ProductCard{tc.search: tc.products}})
 			steps := 0
 			r.llm.http.Transport = writeToolRoundTripper(func(*http.Request) (*http.Response, error) {
 				steps++
@@ -298,7 +298,7 @@ func TestReactSearchProductValidationErrorDoesNotConsumeBudget(t *testing.T) {
 				"休闲裤": {{ProductID: "p_pants1", Name: "直筒休闲裤", Brand: "优衣库", Price: "259.00", StockStatus: "in_stock"}},
 			},
 		}
-		r.store = spy
+		r.replaceStoreForTest(spy)
 		steps := 0
 		r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 			steps++
@@ -351,7 +351,7 @@ func TestReactProductSearchBudgetAllowsOutfitAndRetry(t *testing.T) {
 		"运动鞋": {{ProductID: "shoes", Name: "轻便运动鞋", Price: "399.00"}},
 		"跑步鞋": {{ProductID: "running", Name: "缓震跑步鞋", Price: "499.00"}},
 	}}
-	r.store = spy
+	r.replaceStoreForTest(spy)
 	queries := []string{"衣服", "卫衣", "休闲裤", "运动鞋", "跑步鞋", "帆布鞋"}
 	steps := 0
 	const prose = "搭配可以选棉质卫衣、直筒休闲裤和轻便运动鞋。"
@@ -423,7 +423,7 @@ func TestReactFinalReservedProtocolTolerance(t *testing.T) {
 		t.Helper()
 		r, base, run, _ := rerankInputFixture(t)
 		spy := &answerGuardRecallSpy{readToolSpy: base, brands: brands, recall: recall}
-		r.store = spy
+		r.replaceStoreForTest(spy)
 		steps := 0
 		r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 			steps++

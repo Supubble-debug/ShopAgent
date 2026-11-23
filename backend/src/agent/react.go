@@ -656,12 +656,13 @@ func (r *Runtime) emitReactFinalText(ctx context.Context, run domain.AgentRun, p
 }
 
 func (r *Runtime) newAgentOutputFilter(ctx context.Context, run domain.AgentRun, allowedProductIDs []string, emit func(domain.SSEEvent) error, filterErr *error) *streamTextFilter {
+	catalog := r.storeDependencies().catalog
 	return newStreamTextFilter(allowedProductIDs, streamFilterCallbacks{
 		OnItem: func(productID string) {
 			if *filterErr != nil {
 				return
 			}
-			product, ok := r.store.GetProduct(ctx, productID)
+			product, ok := catalog.GetProduct(ctx, productID)
 			if !ok {
 				return
 			}

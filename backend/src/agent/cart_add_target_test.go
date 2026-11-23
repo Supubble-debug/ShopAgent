@@ -120,7 +120,7 @@ func cartTargetFixture(t *testing.T, four bool) (*Runtime, *cartTargetStore, dom
 	run := domain.AgentRun{RunID: "cart", MessageID: "cart_message", AccountID: prior.AccountID, SessionID: prior.SessionID}
 	sources := domain.ProductUserSources{Current: domain.UserMessage{AccountID: run.AccountID, SessionID: run.SessionID, MessageID: run.MessageID}, History: []domain.ConversationRecord{{RunID: prior.RunID, MessageID: prior.MessageID, AccountID: prior.AccountID, SessionID: prior.SessionID, UserQuery: "推荐电脑", CreatedAt: now, UpdatedAt: now}}}
 	r := testWriteRuntime(s.writeToolSpy)
-	r.store = s
+	r.replaceStoreForTest(s)
 	return r, s, run, sources
 }
 func cartTargetInvoke(t *testing.T, r *Runtime, run domain.AgentRun, sources domain.ProductUserSources, q string) (reactRunResult, error) {

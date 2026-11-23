@@ -143,7 +143,7 @@ func TestWriteToolsFastActionsRemainValidated(t *testing.T) {
 			s := newWriteToolSpy()
 			r := testWriteRuntime(s)
 			if tc.tool == toolAddCartItem {
-				r.store = legacyCartCatalogSpy(s)
+				r.replaceStoreForTest(legacyCartCatalogSpy(s))
 			}
 			result, handled, err := r.runNonGuideAction(context.Background(), domain.AgentRun{AccountID: "acct_test", RunID: "run_test"}, runPlan{Route: "non_guide", Intent: tc.intent}, tc.query, func(domain.SSEEvent) error { return nil })
 			if err != nil || !handled || len(result.Observations) != 1 || !result.Observations[0].OK || s.calls[tc.tool] != 1 {

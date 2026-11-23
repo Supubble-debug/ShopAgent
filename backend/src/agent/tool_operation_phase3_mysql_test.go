@@ -281,7 +281,7 @@ func TestPhase3SixToolReactModelErrorsReplayAndUncertainTraceMySQL(t *testing.T)
 			t.Run(fmt.Sprintf("%s/lost=%v", tool, lost), func(t *testing.T) {
 				db, r, run, raw := phase3AgentFixture(t, tool)
 				if lost {
-					r.store = &phase3LostResponseStore{Store: r.store}
+					r.replaceStoreForTest(&phase3LostResponseStore{Store: r.store})
 				}
 				r.llm = NewLLMClient(ModelConfig{APIKey: "local-test", BaseURL: "http://model.invalid"})
 				requests := 0
@@ -415,7 +415,7 @@ func TestPhase3SixToolWaitingTraceAndRecoveryMySQL(t *testing.T) {
 			db, r, run, raw := phase3AgentFixture(t, tool)
 			realStore := r.store
 			blocked := &phase3BlockedClaimStore{Store: realStore, db: db}
-			r.store = blocked
+			r.replaceStoreForTest(blocked)
 			t.Cleanup(func() {
 				if blocked.blocker != nil {
 					_ = blocked.blocker.Rollback()

@@ -140,7 +140,7 @@ func TestRerankDetailsActualHTTPAndCandidateSnapshot(t *testing.T) {
 	d.Price = "99999.00"
 	d.RiskNotes = []string{"注意湿滑路面"}
 	spy := &rerankDetailSpy{readToolSpy: s, rows: []domain.ProductDetail{d}}
-	r.store = spy
+	r.replaceStoreForTest(spy)
 	ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: "夏天运动鞋预算500元以内"}, nil)
 	obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","llm_filter_enabled":false}`)
 	if !obs.OK || len(*rec.requests) != 1 || spy.calls != 1 || rec.calls.Load() != 0 {
@@ -165,7 +165,7 @@ func TestRerankLongProductScopeTailAndCache(t *testing.T) {
 	d := domain.ProductDetail{ProductCard: card, Attributes: []domain.ProductAttribute{{Key: "重量", Value: "单只42码185", Unit: "g"}}, SuitableFor: []string{"商家称适合短距离通勤"}, NotSuitableFor: []string{"长途"}, Description: "开头：单只42码重量185g。" + strings.Repeat("背景介绍。", 700) + "中间：雨天不宜使用，除非保持干燥。" + strings.Repeat("背景介绍。", 700) + "尾部：不适合通勤走长路。"}
 	d.RiskNotes = []string{"适用信息有冲突，尚未核验"}
 	spy := &rerankDetailSpy{readToolSpy: s, rows: []domain.ProductDetail{d}}
-	r.store = spy
+	r.replaceStoreForTest(spy)
 	for _, query := range []string{"运动鞋", "透气运动鞋"} {
 		ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: "夏天通勤的运动鞋"}, nil)
 		obs := rerankSearch(r, ctx, run, `{"query":"`+query+`","llm_filter_enabled":false}`)
@@ -213,7 +213,7 @@ func TestRerankDetailUnavailableIdentityAndDisabled(t *testing.T) {
 			s.products[0].MerchantID = "m"
 			d := domain.ProductDetail{ProductCard: s.products[0], Description: "must_not_leak"}
 			spy := &rerankDetailSpy{readToolSpy: s}
-			r.store = spy
+			r.replaceStoreForTest(spy)
 			switch mode {
 			case "read_failed":
 				spy.err = errors.New("offline")

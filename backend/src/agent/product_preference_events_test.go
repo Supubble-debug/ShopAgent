@@ -96,7 +96,7 @@ func TestProductPreferenceRuntimeAllAnswerChannels(t *testing.T) {
 			spy.recall = append([]domain.ProductCard{}, spy.products[:3]...)
 			scope := sourceCtx.Value(productUserKey{}).(productUserScope)
 			s := &preferenceChannelStore{preferenceStreamStore: &preferenceStreamStore{preferenceTestStore: spy, history: scope.Sources.History}}
-			r.store = s
+			r.replaceStoreForTest(s)
 			if mode == "historical_soft" {
 				s.history = append(s.history,
 					domain.ConversationRecord{RunID: "reject", MessageID: "reject", UserQuery: "尽量别选苹果"},

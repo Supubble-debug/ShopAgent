@@ -81,7 +81,7 @@ func retrievalMemory(text string, n int) (domain.ConversationRecord, domain.Stru
 func newStructuredRetrievalRuntime() (*Runtime, *structuredRetrievalStore) {
 	r, old := newMemoryRepairRuntime()
 	s := &structuredRetrievalStore{memoryRepairStore: old, sources: map[string]domain.ConversationRecord{}}
-	r.store = s
+	r.replaceStoreForTest(s)
 	r.configs = configcenter.NewMemoryCenter([]domain.AppConfig{{ConfigKey: "memory.structured_enabled", ConfigValue: "true"}, {ConfigKey: "ai.model.memory_retrieval", ConfigValue: "selected-memory-role"}})
 	return r, s
 }

@@ -220,9 +220,7 @@ func (r *Runtime) prepareRerankDocuments(ctx context.Context, model, query strin
 	}
 	details := map[string]domain.ProductDetail{}
 	status := "capability_unavailable_card_only"
-	if reader, ok := r.store.(interface {
-		ProductDetailsForRerank(context.Context, []string) ([]domain.ProductDetail, error)
-	}); ok {
+	if reader := r.storeDependencies().rerankDetails; reader != nil {
 		status = "missing_or_not_visible"
 		detailCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		rows, err := reader.ProductDetailsForRerank(detailCtx, productCardIDs(products))

@@ -266,17 +266,18 @@ func (r *Runtime) cartContinuation(ctx context.Context, run domain.AgentRun, q s
 		}
 		ids := productIDsFromText(q)
 		tokens := cartDescriptors(q)
+		catalog := r.storeDependencies().catalog
 		for _, c := range pending.Candidates {
 			if containsString(ids, c.Product.ProductID) || (len(tokens) > 0 && cartMatches(tokens, c.Product.Name)) {
 				return true
 			}
 			if len(tokens) > 0 {
-				p, ok := r.store.GetProduct(ctx, c.Product.ProductID)
+				p, ok := catalog.GetProduct(ctx, c.Product.ProductID)
 				if !ok {
 					continue
 				}
 				text := p.Name
-				for _, sku := range r.store.ListProductSKUs(ctx, c.Product.ProductID) {
+				for _, sku := range catalog.ListProductSKUs(ctx, c.Product.ProductID) {
 					for _, value := range sku.Specs {
 						text += " " + value
 					}

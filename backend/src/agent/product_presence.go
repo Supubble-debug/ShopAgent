@@ -40,17 +40,14 @@ func (r *Runtime) currentProductInquiry(ctx context.Context, run domain.AgentRun
 }
 
 func (r *Runtime) productSearchInventory(ctx context.Context, targets []string, budget *productPriceConstraint, recalled []string) (domain.ProductPresenceReport, error) {
-	if reader, ok := r.store.(interface {
-		ProductSearchInventory(context.Context, []string, *int64, *int64, []string) (domain.ProductPresenceReport, error)
-	}); ok {
+	deps := r.storeDependencies()
+	if reader := deps.inventory; reader != nil {
 		if budget != nil {
 			return reader.ProductSearchInventory(ctx, targets, budget.MinCents, budget.MaxCents, recalled)
 		}
 		return reader.ProductSearchInventory(ctx, targets, nil, nil, recalled)
 	}
-	if reader, ok := r.store.(interface {
-		LookupProductPresence(context.Context, []string) (domain.ProductPresenceReport, error)
-	}); ok {
+	if reader := deps.presence; reader != nil {
 		return reader.LookupProductPresence(ctx, targets)
 	}
 	return domain.ProductPresenceReport{ExecutionStatus: "unavailable", EvidenceScope: "recommendation_recall_only"}, nil

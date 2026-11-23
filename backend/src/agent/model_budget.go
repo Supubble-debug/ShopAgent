@@ -69,27 +69,22 @@ func (r *Runtime) budgetContext(ctx context.Context, run domain.AgentRun, role, 
 		contextRaw = value
 		contextSource = "ai.context.policy"
 	}
+	deps := r.storeDependencies()
 	guard := func(check context.Context) error {
-		if run.RunID == "" || r.store == nil {
+		if run.RunID == "" || deps.runs == nil {
 			return nil
 		}
-		if checker, ok := r.store.(interface {
-			CheckRunExecution(context.Context, string, string) error
-		}); ok {
+		if checker := deps.runGuard; checker != nil {
 			return checker.CheckRunExecution(check, run.AccountID, run.RunID)
 		}
-		if r.store.IsRunCanceled(check, run.RunID) {
+		if deps.runs.IsRunCanceled(check, run.RunID) {
 			return context.Canceled
 		}
 		return nil
 	}
 	runDeadline := func(check context.Context) (time.Time, error) {
-		if run.RunID != "" {
-			if checker, ok := r.store.(interface {
-				RunExecutionDeadline(context.Context, string, string) (time.Time, error)
-			}); ok {
-				return checker.RunExecutionDeadline(check, run.AccountID, run.RunID)
-			}
+		if run.RunID != "" && deps.runDeadline != nil {
+			return deps.runDeadline.RunExecutionDeadline(check, run.AccountID, run.RunID)
 		}
 		return time.Time{}, nil
 	}

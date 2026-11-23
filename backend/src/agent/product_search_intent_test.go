@@ -13,7 +13,7 @@ func TestUnifiedProductSearchPriceAndRerank(t *testing.T) {
 	for _, text := range []string{"有没有500以内的鞋", "推荐500以内的鞋", "红色女鞋不是有500以内的吗", "有没有10000以内的iphone"} {
 		t.Run(text, func(t *testing.T) {
 			r, s, run, requests := rerankInputFixture(t)
-			r.store = &categoryReadToolSpy{s}
+			r.replaceStoreForTest(&categoryReadToolSpy{s})
 			query, name, price, over := "鞋", "红色女鞋", "251.93", "500.01"
 			if strings.HasPrefix(text, "推荐") {
 				query = "运动鞋"
@@ -56,7 +56,7 @@ func TestUnifiedProductPurchaseIntentReplay(t *testing.T) {
 		{ProductID: "apple-other", Name: "Apple OtherBook", Brand: "Apple 苹果", Price: "7999"},
 		{ProductID: "other", Name: "Other 笔记本", Brand: "Other", Price: "3999"},
 	}
-	r.store = &preferenceTestStore{readToolSpy: s}
+	r.replaceStoreForTest(&preferenceTestStore{readToolSpy: s})
 	modelTransport := r.llm.http.Transport
 	r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 		if !strings.HasSuffix(req.URL.Path, "/text-rerank") && strings.Contains(req.URL.Path, "chat/completions") {

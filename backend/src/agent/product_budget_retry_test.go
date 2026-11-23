@@ -28,7 +28,7 @@ func TestBudgetRetryActualRerankRequests(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, s, run, requests := rerankInputFixture(t)
-			r.store = &categoryReadToolSpy{s}
+			r.replaceStoreForTest(&categoryReadToolSpy{s})
 			s.products = []domain.ProductCard{
 				{ProductID: "within", CategoryID: "running", Name: "跑步鞋", Price: "399.00"},
 				{ProductID: "over", CategoryID: "shoes", Name: "运动鞋", Price: "899.00"},
@@ -171,7 +171,7 @@ func TestBudgetRetryTwoNoMatchesConvergeAndGenerateAnswer(t *testing.T) {
 
 func TestBudgetRetryCatalogScopeIsBounded(t *testing.T) {
 	r, s, _, _ := rerankInputFixture(t)
-	r.store = &categoryReadToolSpy{s}
+	r.replaceStoreForTest(&categoryReadToolSpy{s})
 	if kept, dropped := r.productRecallCategoryScope(t.Context(), "运动鞋").filter([]domain.ProductCard{{ProductID: "broad", CategoryID: "fashion"}}); len(kept) != 1 || len(dropped) != 0 {
 		t.Fatal("a broad category is not proof of an incompatible object", kept, dropped)
 	}

@@ -21,7 +21,7 @@ func (s budgetStreamStore) ProductCategoryTreeForRelevance(ctx context.Context) 
 func TestProductBudgetContinuationStream(t *testing.T) {
 	r, spy, run, _ := preferenceFixture(t, "")
 	s := budgetStreamStore{&preferenceStreamStore{preferenceTestStore: spy}}
-	r.store = s
+	r.replaceStoreForTest(s)
 	spy.products = []domain.ProductCard{
 		{ProductID: "within", Name: "通勤运动鞋", CategoryID: "running", Price: "1000.00"},
 		{ProductID: "expensive", Name: "通勤运动鞋", CategoryID: "running", Price: "1000.01"},
@@ -81,7 +81,7 @@ func TestProductBudgetContinuationStream(t *testing.T) {
 
 func TestProductBudgetMultiturnRecommendation(t *testing.T) {
 	r, s, run, _ := rerankInputFixture(t)
-	r.store = &categoryReadToolSpy{s}
+	r.replaceStoreForTest(&categoryReadToolSpy{s})
 	s.products = nil
 	for _, price := range []string{"500.00", "899.00", "1000.00", "1000.01"} {
 		s.products = append(s.products, domain.ProductCard{ProductID: price, Name: "通勤运动鞋", CategoryID: "running", Price: price})
@@ -233,7 +233,7 @@ func TestProductBudgetInaccurateCurrentBudgetQuoteFallback(t *testing.T) {
 	newFixture := func(t *testing.T) (*Runtime, domain.AgentRun) {
 		t.Helper()
 		r, s, run, _ := rerankInputFixture(t)
-		r.store = &categoryReadToolSpy{s}
+		r.replaceStoreForTest(&categoryReadToolSpy{s})
 		s.products = nil
 		for _, price := range []string{"500.00", "899.00", "1000.00", "1000.01"} {
 			s.products = append(s.products, domain.ProductCard{ProductID: price, Name: "通勤运动鞋", CategoryID: "running", Price: price})
@@ -353,7 +353,7 @@ func TestProductOutfitBudgetEditKeepsEarlierRecallAfterInvalidQuote(t *testing.T
 	store := budgetStreamStore{&preferenceStreamStore{preferenceTestStore: spy, history: []domain.ConversationRecord{
 		{MessageID: "outfit", RunID: "outfit-run", UserQuery: "预算1000，衣服+裤子+鞋子"},
 	}}}
-	r.store = store
+	r.replaceStoreForTest(store)
 	spy.recallSet = true
 	spy.products = []domain.ProductCard{
 		{ProductID: "shoe1", Name: "通勤运动鞋", CategoryID: "running", Price: "300.00"},

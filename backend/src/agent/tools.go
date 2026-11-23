@@ -340,7 +340,7 @@ func (r *Runtime) toolSearchImageProducts(ctx context.Context, run domain.AgentR
 	}
 
 	searchStartedAt := time.Now()
-	products, searchErr := r.store.SearchProductsByImageVector(ctx, vector, limit)
+	products, searchErr := r.storeDependencies().catalog.SearchProductsByImageVector(ctx, vector, limit)
 	searchMS := time.Since(searchStartedAt).Milliseconds()
 	if searchErr != nil {
 		return toolObservation{

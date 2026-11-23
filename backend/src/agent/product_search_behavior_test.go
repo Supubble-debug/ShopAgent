@@ -64,7 +64,7 @@ func TestProductSearchBehaviorBaseline(t *testing.T) {
 				{ProductID: "over", Name: "华为手机高配版", Brand: "Huawei 华为", Price: "6000", StockStatus: "in_stock"},
 			}
 			calls := []any{}
-			r.store = &searchBehaviorStore{readToolSpy: spy, callsInOrder: &calls, inventoryFailure: tc.mode == "inventory_failure"}
+			r.replaceStoreForTest(&searchBehaviorStore{readToolSpy: spy, callsInOrder: &calls, inventoryFailure: tc.mode == "inventory_failure"})
 			r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 				var payload map[string]any
 				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {

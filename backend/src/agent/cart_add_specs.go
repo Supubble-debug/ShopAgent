@@ -31,14 +31,13 @@ func (r *cartFactsReader) get(ctx context.Context, id string) cartProductFacts {
 		return f
 	}
 	f := cartProductFacts{}
-	if reader, ok := r.runtime.store.(interface {
-		GetCartProduct(context.Context, string) (domain.ProductDetail, []domain.ProductSKU, bool, error)
-	}); ok {
+	deps := r.runtime.storeDependencies()
+	if reader := deps.cartProduct; reader != nil {
 		f.Product, f.SKUs, f.Found, f.Err = reader.GetCartProduct(ctx, id)
 	} else {
-		f.Product, f.Found = r.runtime.store.GetProduct(ctx, id)
+		f.Product, f.Found = deps.catalog.GetProduct(ctx, id)
 		if f.Found {
-			f.SKUs = r.runtime.store.ListProductSKUs(ctx, id)
+			f.SKUs = deps.catalog.ListProductSKUs(ctx, id)
 		}
 		f.Err = ctx.Err()
 	}
@@ -300,10 +299,8 @@ func (r *Runtime) cartCatalogCandidates(ctx context.Context, run domain.AgentRun
 	if anchor == "" {
 		return nil, "missing_product_identity", nil
 	}
-	reader, ok := r.store.(interface {
-		LookupCartProducts(context.Context, string) ([]domain.ProductCard, bool, error)
-	})
-	if !ok {
+	reader := r.storeDependencies().cartCatalog
+	if reader == nil {
 		return nil, "catalog_reader_unavailable", nil
 	}
 	products, truncated, err := reader.LookupCartProducts(ctx, anchor)

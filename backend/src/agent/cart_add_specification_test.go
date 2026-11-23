@@ -48,7 +48,7 @@ func (s *specificationStore) GetCartProduct(ctx context.Context, id string) (dom
 func specificationFixture(t *testing.T) (*Runtime, *specificationStore, domain.AgentRun, domain.ProductUserSources) {
 	r, base, run, src := cartTargetFixture(t, true)
 	s := &specificationStore{cartTargetStore: base}
-	r.store = s
+	r.replaceStoreForTest(s)
 	for _, tc := range []struct{ id, name string }{
 		{"p_phone_pro", "Apple iPhone 17 Pro 6.3英寸 A19 Pro 256GB 全网通旗舰手机"},
 		{"p_phone_max", "Apple iPhone 17 Pro Max 6.9英寸 A19 Pro 256GB 大屏旗舰手机"},

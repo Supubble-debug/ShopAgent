@@ -143,11 +143,12 @@ func (r *Runtime) preferenceContextProducts(ctx context.Context, history []domai
 			return "", nil, errors.New("selection context exceeds 20 catalog objects")
 		}
 		cards := []domain.ProductCard{}
+		catalog := r.storeDependencies().catalog
 		for _, id := range ids {
 			if ctx.Err() != nil {
 				return "", nil, ctx.Err()
 			}
-			p, ok := r.store.GetProduct(ctx, id)
+			p, ok := catalog.GetProduct(ctx, id)
 			if !ok || p.ProductID != id {
 				return "", nil, errors.New("selection catalog object unavailable")
 			}

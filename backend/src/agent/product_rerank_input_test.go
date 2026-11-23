@@ -193,7 +193,7 @@ func TestProductRerankStoredSourceAndLegacyEval(t *testing.T) {
 		t.Run(map[bool]string{false: "legacy_eval", true: "stored_source"}[trusted], func(t *testing.T) {
 			r, s, run, requests := rerankInputFixture(t)
 			if trusted {
-				r.store = &rerankSourceStore{readToolSpy: s, sources: domain.ProductUserSources{Current: domain.UserMessage{AccountID: run.AccountID, SessionID: run.SessionID, MessageID: run.MessageID, Content: "预算800，夏天通勤，步行一万步"}}}
+				r.replaceStoreForTest(&rerankSourceStore{readToolSpy: s, sources: domain.ProductUserSources{Current: domain.UserMessage{AccountID: run.AccountID, SessionID: run.SessionID, MessageID: run.MessageID, Content: "预算800，夏天通勤，步行一万步"}}})
 			} else {
 				run = domain.AgentRun{}
 			}

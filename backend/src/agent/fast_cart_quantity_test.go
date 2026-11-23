@@ -28,7 +28,7 @@ func TestFastCartAddRespectsExplicitQuantity(t *testing.T) {
 		t.Run(tc.query, func(t *testing.T) {
 			s := newWriteToolSpy()
 			r := testWriteRuntime(s)
-			r.store = legacyCartCatalogSpy(s)
+			r.replaceStoreForTest(legacyCartCatalogSpy(s))
 			result, handled, err := r.runNonGuideAction(context.Background(), domain.AgentRun{RunID: "run_test", AccountID: "acct_test"}, runPlan{Route: "non_guide", Intent: "cart_service"}, tc.query, func(domain.SSEEvent) error { return nil })
 			if err != nil || !handled || s.calls[toolAddCartItem] != 1 || s.quantity != tc.want {
 				t.Fatalf("want quantity=%d, got %d, calls=%v, error=%v", tc.want, s.quantity, s.calls, err)

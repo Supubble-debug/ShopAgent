@@ -157,7 +157,7 @@ func TestProductRecommendationQueries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r, s, run, _ := rerankInputFixture(t)
 			recall := &recommendationRecallSpy{readToolSpy: s, recall: products, failed: tc.queryFailure}
-			r.store = recall
+			r.replaceStoreForTest(recall)
 			var history []domain.ConversationRecord
 			if tc.withHistory {
 				history = []domain.ConversationRecord{{RunID: "old-run", MessageID: "old", UserQuery: "推荐800元以内的衣服"}}

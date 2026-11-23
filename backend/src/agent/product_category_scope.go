@@ -21,10 +21,8 @@ func (r *Runtime) productRecallCategoryScope(ctx context.Context, query string) 
 }
 
 func (r *Runtime) productCategoryTree(ctx context.Context) []domain.Category {
-	reader, ok := r.store.(interface {
-		ProductCategoryTreeForRelevance(context.Context) []domain.Category
-	})
-	if !ok {
+	reader := r.storeDependencies().categoryTree
+	if reader == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)

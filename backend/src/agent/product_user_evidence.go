@@ -83,9 +83,7 @@ func (r *Runtime) productUserSources(ctx context.Context, run domain.AgentRun) (
 	if scope, ok := productUserScopeForRun(ctx, run); ok && scope.hasSources {
 		return scope.Sources, validatePreferenceSources(run, scope.Sources)
 	}
-	if reader, ok := r.store.(interface {
-		ProductUserSources(context.Context, string, string, time.Time, int) (domain.ProductUserSources, error)
-	}); ok && run.RunID != "" && run.AccountID != "" {
+	if reader := r.storeDependencies().productUserSources; reader != nil && run.RunID != "" && run.AccountID != "" {
 		values := map[string]string{}
 		if r.configs != nil {
 			values = r.configs.GetMap(ctx)
@@ -226,9 +224,7 @@ func (r *Runtime) productNegative(ctx context.Context, run domain.AgentRun, cate
 	preferenceSources := productPreferenceTaskSources(sources, categories)
 	events := exclusionEvents(preferenceSources, run.RunID)
 	labels := []string{}
-	if reader, ok := r.store.(interface {
-		ProductBrandLabels(context.Context, []string) ([]string, error)
-	}); ok {
+	if reader := r.storeDependencies().brandLabels; reader != nil {
 		values := []string{}
 		for _, e := range events {
 			if e.Value != "" {

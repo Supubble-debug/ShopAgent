@@ -55,16 +55,11 @@ func (r *Runtime) recallProductSearch(ctx context.Context, query string) ([]doma
 		configValues = r.configs.GetMap(ctx)
 	}
 	initialVectorLimit := intFromMap(configValues, "retrieval.product.initial_vector_limit", 80)
-	var products []domain.ProductCard
-	var queryErr error
-	if reader, ok := r.store.(interface {
-		SearchProductsChecked(context.Context, string, int) ([]domain.ProductCard, error)
-	}); ok {
-		products, queryErr = reader.SearchProductsChecked(ctx, query, initialVectorLimit)
-	} else {
-		products = r.store.SearchProductsLimit(ctx, query, initialVectorLimit)
+	deps := r.storeDependencies()
+	if reader := deps.checkedSearch; reader != nil {
+		return reader.SearchProductsChecked(ctx, query, initialVectorLimit)
 	}
-	return products, queryErr
+	return deps.catalog.SearchProductsLimit(ctx, query, initialVectorLimit), nil
 }
 
 // applyProductSearchInventory reconciles recalled candidates with current stock.
