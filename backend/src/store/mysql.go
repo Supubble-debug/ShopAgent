@@ -27,6 +27,8 @@ type MySQLStore struct {
 	db            *sql.DB
 	vector        *rag.Client
 	imageEmbedder imagevector.Embedder
+	// Unexported deterministic fault seam used by isolated transaction tests only.
+	toolOperationHook func(stage string) error
 }
 
 func NewMySQLStore(db *sql.DB) *MySQLStore {
@@ -83,7 +85,25 @@ func (s *MySQLStore) Migrate(ctx context.Context) error {
 	if err := s.ensureAccessSchema(ctx); err != nil {
 		return err
 	}
-	return nil
+	if err := s.MigrateKnowledgeEvidence(ctx); err != nil {
+		return err
+	}
+	if err := s.MigrateProductDocuments(ctx); err != nil {
+		return err
+	}
+	if err := s.MigrateGeneration(ctx); err != nil {
+		return err
+	}
+	if err := s.MigrateRunOutput(ctx); err != nil {
+		return err
+	}
+	if err := s.MigrateStructuredMemory(ctx); err != nil {
+		return err
+	}
+	if err := s.MigrateToolOperations(ctx); err != nil {
+		return err
+	}
+	return s.MigrateOrderDiscounts(ctx)
 }
 
 func (s *MySQLStore) BootstrapVectorIndex(ctx context.Context) error {
@@ -903,10 +923,10 @@ func (s *MySQLStore) GetSessionDetail(ctx context.Context, accountID string, ses
 }
 
 func (s *MySQLStore) CreateUserMessage(ctx context.Context, input domain.UserMessage) (domain.UserMessage, bool, error) {
-	input.MessageID = nextID("msg")
-	if strings.TrimSpace(input.ClientMessageID) == "" {
-		input.ClientMessageID = "server_" + input.MessageID
+	if err := domain.ValidateClientMessageID(input.ClientMessageID); err != nil {
+		return domain.UserMessage{}, false, err
 	}
+	input.MessageID = nextID("msg")
 	input.CreatedAt = time.Now()
 	attachments, err := json.Marshal(input.Attachments)
 	if err != nil {
@@ -919,6 +939,16 @@ func (s *MySQLStore) CreateUserMessage(ctx context.Context, input domain.UserMes
 	if err != nil {
 		if isDuplicateKeyError(err) {
 			if existing, ok := s.getUserMessageByClientMessageID(ctx, input.AccountID, input.SessionID, input.ClientMessageID); ok {
+				normalizeAttachments := func(values []domain.Attachment) string {
+					if values == nil {
+						values = []domain.Attachment{}
+					}
+					raw, _ := json.Marshal(values)
+					return string(raw)
+				}
+				if existing.ClientMessageID != input.ClientMessageID || existing.Content != input.Content || normalizeAttachments(existing.Attachments) != normalizeAttachments(input.Attachments) {
+					return domain.UserMessage{}, false, &domain.MessageIdentityError{Code: "client_message_conflict", Reason: "该 client_message_id 已绑定其他内容或附件；重试必须使用原始消息，新意图才可使用新编号"}
+				}
 				return existing, false, nil
 			}
 		}
@@ -967,7 +997,7 @@ func (s *MySQLStore) getUserMessageByClientMessageID(ctx context.Context, accoun
 
 func (s *MySQLStore) listRunsByMessage(ctx context.Context, accountID string, messageID string) []domain.AgentRun {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT run_id, session_id, message_id, account_id, status, trace_id, COALESCE(content, ''), COALESCE(CAST(blocks_json AS CHAR), ''), COALESCE(CAST(followups_json AS CHAR), ''), COALESCE(CAST(segments_json AS CHAR), ''), created_at, updated_at
+		SELECT run_id, session_id, message_id, account_id, status, trace_id, COALESCE(content, ''), COALESCE(CAST(blocks_json AS CHAR), ''), COALESCE(CAST(followups_json AS CHAR), ''), COALESCE(CAST(segments_json AS CHAR), ''), COALESCE(CAST(generation_json AS CHAR), ''), created_at, updated_at
 		FROM agent_runs
 		WHERE account_id = ? AND message_id = ?
 		ORDER BY created_at, run_id
@@ -996,7 +1026,7 @@ func (s *MySQLStore) ListRecentAgentRuns(ctx context.Context, limit int) []domai
 		SELECT
 			ar.run_id, ar.session_id, ar.message_id, ar.account_id, ar.status, ar.trace_id,
 			COALESCE(um.content, ''),
-			COALESCE(ar.content, ''), COALESCE(CAST(ar.blocks_json AS CHAR), ''), COALESCE(CAST(ar.followups_json AS CHAR), ''), COALESCE(CAST(ar.segments_json AS CHAR), ''),
+			COALESCE(ar.content, ''), COALESCE(CAST(ar.blocks_json AS CHAR), ''), COALESCE(CAST(ar.followups_json AS CHAR), ''), COALESCE(CAST(ar.segments_json AS CHAR), ''), COALESCE(CAST(ar.generation_json AS CHAR), ''),
 			ar.created_at, ar.updated_at
 		FROM agent_runs ar
 		LEFT JOIN user_messages um ON um.message_id = ar.message_id AND um.account_id = ar.account_id
@@ -1010,7 +1040,7 @@ func (s *MySQLStore) ListRecentAgentRuns(ctx context.Context, limit int) []domai
 
 	items := make([]domain.AgentRun, 0)
 	for rows.Next() {
-		item, err := scanAgentRun(rows)
+		item, err := scanAgentRunWithQueryTitle(rows)
 		if err != nil {
 			return nil
 		}
@@ -1026,7 +1056,7 @@ func (s *MySQLStore) ListAgentRunsPage(ctx context.Context, page int, pageSize i
 		SELECT
 			ar.run_id, ar.session_id, ar.message_id, ar.account_id, ar.status, ar.trace_id,
 			COALESCE(um.content, ''),
-			COALESCE(ar.content, ''), COALESCE(CAST(ar.blocks_json AS CHAR), ''), COALESCE(CAST(ar.followups_json AS CHAR), ''), COALESCE(CAST(ar.segments_json AS CHAR), ''),
+			COALESCE(ar.content, ''), COALESCE(CAST(ar.blocks_json AS CHAR), ''), COALESCE(CAST(ar.followups_json AS CHAR), ''), COALESCE(CAST(ar.segments_json AS CHAR), ''), COALESCE(CAST(ar.generation_json AS CHAR), ''),
 			ar.created_at, ar.updated_at
 		FROM agent_runs ar
 		LEFT JOIN user_messages um ON um.message_id = ar.message_id AND um.account_id = ar.account_id
@@ -1050,6 +1080,14 @@ func (s *MySQLStore) ListAgentRunsPage(ctx context.Context, page int, pageSize i
 }
 
 func (s *MySQLStore) CreateRun(ctx context.Context, accountID string, sessionID string, messageID string) (domain.AgentRun, bool, error) {
+	return s.createRun(ctx, accountID, sessionID, messageID, false)
+}
+
+func (s *MySQLStore) CreateTextRun(ctx context.Context, accountID, sessionID, messageID string) (domain.AgentRun, bool, error) {
+	return s.createRun(ctx, accountID, sessionID, messageID, true)
+}
+
+func (s *MySQLStore) createRun(ctx context.Context, accountID, sessionID, messageID string, text bool) (domain.AgentRun, bool, error) {
 	now := time.Now()
 	run := domain.AgentRun{
 		RunID:     nextID("run"),
@@ -1061,11 +1099,17 @@ func (s *MySQLStore) CreateRun(ctx context.Context, accountID string, sessionID 
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.AgentRun{}, false, err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO agent_runs (run_id, session_id, message_id, account_id, status, trace_id, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	`, run.RunID, run.SessionID, run.MessageID, run.AccountID, string(run.Status), run.TraceID, run.CreatedAt, run.UpdatedAt)
 	if err != nil {
+		_ = tx.Rollback()
 		if isDuplicateKeyError(err) {
 			if existing, ok := s.getRunByMessage(ctx, accountID, messageID); ok {
 				return existing, false, nil
@@ -1073,12 +1117,21 @@ func (s *MySQLStore) CreateRun(ctx context.Context, accountID string, sessionID 
 		}
 		return domain.AgentRun{}, false, fmt.Errorf("insert agent run: %w", err)
 	}
+	if text {
+		_, err = tx.ExecContext(ctx, `INSERT INTO agent_run_streams(run_id, deadline_at) VALUES (?, DATE_ADD(NOW(6), INTERVAL 300 SECOND))`, run.RunID)
+		if err != nil {
+			return domain.AgentRun{}, false, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return domain.AgentRun{}, false, err
+	}
 	return run, true, nil
 }
 
 func (s *MySQLStore) getRunByMessage(ctx context.Context, accountID string, messageID string) (domain.AgentRun, bool) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT run_id, session_id, message_id, account_id, status, trace_id, COALESCE(content, ''), COALESCE(CAST(blocks_json AS CHAR), ''), COALESCE(CAST(followups_json AS CHAR), ''), COALESCE(CAST(segments_json AS CHAR), ''), created_at, updated_at
+		SELECT run_id, session_id, message_id, account_id, status, trace_id, COALESCE(content, ''), COALESCE(CAST(blocks_json AS CHAR), ''), COALESCE(CAST(followups_json AS CHAR), ''), COALESCE(CAST(segments_json AS CHAR), ''), COALESCE(CAST(generation_json AS CHAR), ''), created_at, updated_at
 		FROM agent_runs
 		WHERE account_id = ? AND message_id = ?
 		ORDER BY created_at, run_id
@@ -1141,15 +1194,8 @@ func (s *MySQLStore) ListRecentConversationRecords(ctx context.Context, accountI
 			COALESCE(CAST(ar.blocks_json AS CHAR), ''),
 			ar.created_at,
 			ar.updated_at
-		FROM agent_runs ar
-		JOIN user_messages um ON um.message_id = ar.message_id AND um.account_id = ar.account_id
-		JOIN chat_sessions cs ON cs.session_id = ar.session_id AND cs.account_id = ar.account_id
-		WHERE ar.account_id = ?
-			AND ar.session_id = ?
-			AND ar.status = 'completed'
-			AND COALESCE(ar.content, '') <> ''
-			AND ar.created_at >= ?
-			AND cs.deleted_at IS NULL
+ `+ConversationHistoryEligibilitySQL+`
+ AND ar.account_id = ? AND ar.session_id = ? AND ar.created_at >= ?
 		ORDER BY ar.created_at DESC, ar.run_id DESC
 		LIMIT ?
 	`, accountID, sessionID, since, limit)
@@ -1178,6 +1224,11 @@ func (s *MySQLStore) ListRecentConversationRecords(ctx context.Context, accountI
 		item.ProductIDs, item.ProductRefs = productRefsFromBlocksJSON(blocksJSON)
 		items = append(items, item)
 	}
+	if rows.Err() != nil {
+		return nil
+	}
+	rows.Close() // release before the evidence query, including single-connection stores
+	s.conversationToolEvidence(ctx, items)
 	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
 		items[i], items[j] = items[j], items[i]
 	}
@@ -1518,16 +1569,8 @@ func (s *MySQLStore) SearchProducts(ctx context.Context, query string) []domain.
 }
 
 func (s *MySQLStore) SearchProductsLimit(ctx context.Context, query string, vectorLimit int) []domain.ProductCard {
-	items := s.ListProducts(ctx, query, "")
-	if vectorLimit <= 0 {
-		vectorLimit = 40
-	}
-	if s.vector != nil && s.vector.Enabled() {
-		if hits, err := s.vector.SearchProducts(ctx, query, vectorLimit); err == nil {
-			items = mergeProductCards(items, s.productCardsByIDs(ctx, hitIDs(hits)))
-		}
-	}
-	return rankProductSearchResults(query, items)
+	items, _ := s.SearchProductsChecked(ctx, query, vectorLimit)
+	return items
 }
 
 func (s *MySQLStore) ListCategories(ctx context.Context) []domain.Category {
@@ -1640,7 +1683,7 @@ func (s *MySQLStore) ListProducts(ctx context.Context, keyword string, categoryI
 func (s *MySQLStore) ListProductsPage(ctx context.Context, keyword string, categoryID string, page int, pageSize int) ([]domain.ProductCard, int) {
 	page, pageSize = normalizePage(page, pageSize)
 	query, args := productListQuery(keyword, categoryID)
-	countQuery := strings.Replace(query, productCardSelect(), "SELECT COUNT(*)", 1)
+	countQuery := strings.Replace(query, productCardSelect(), "SELECT COUNT(*)"+productCardFrom(), 1)
 	total := 0
 	_ = s.db.QueryRowContext(ctx, countQuery, args...).Scan(&total)
 	query += " ORDER BY p.sort_order, p.product_id LIMIT ? OFFSET ?"
@@ -1733,34 +1776,51 @@ func (s *MySQLStore) SearchProductsByImageVector(ctx context.Context, vector []f
 }
 
 func (s *MySQLStore) CreateProduct(ctx context.Context, input domain.ProductUpsertInput) (domain.ProductDetail, error) {
-	productID := input.ProductID
-	if productID == "" {
-		productID = nextID("prod")
-	}
-	input.ProductID = productID
-	normalized := normalizeProductInput(input)
-	if err := s.insertProduct(ctx, normalized); err != nil {
+	if err := input.ValidateDetails(); err != nil {
 		return domain.ProductDetail{}, err
 	}
-	if err := s.upsertDefaultSKU(ctx, normalized); err != nil {
+	if input.ProductID == "" {
+		input.ProductID = nextID("prod")
+	}
+	input = normalizeProductInput(input)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return domain.ProductDetail{}, err
 	}
-	product, ok := s.GetProduct(ctx, productID)
-	if !ok {
-		return domain.ProductDetail{}, errors.New("created product not found")
+	defer tx.Rollback()
+	if err = lockMerchant(ctx, tx, input.MerchantID); err != nil {
+		return domain.ProductDetail{}, err
+	}
+	if err = insertProductWith(ctx, tx, input); err != nil {
+		return domain.ProductDetail{}, err
+	}
+	if err = upsertDefaultSKUWith(ctx, tx, input); err != nil {
+		return domain.ProductDetail{}, err
+	}
+	for _, id := range uniqueStrings(input.DocumentIDs) {
+		if err = bindDocumentTx(ctx, tx, input.MerchantID, id, input.ProductID, nil); err != nil {
+			return domain.ProductDetail{}, err
+		}
+	}
+	product, err := scanProductDetail(tx.QueryRowContext(ctx, productDetailSelect()+` WHERE p.product_id = ?`, input.ProductID))
+	if err != nil {
+		return domain.ProductDetail{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return domain.ProductDetail{}, err
 	}
 	return product, nil
 }
 
-func (s *MySQLStore) insertProduct(ctx context.Context, input domain.ProductUpsertInput) error {
-	_, err := s.db.ExecContext(ctx, `
+func insertProductWith(ctx context.Context, db sqlExecutor, input domain.ProductUpsertInput) error {
+	_, err := db.ExecContext(ctx, `
 		INSERT INTO products (
 			product_id, merchant_id, name, brand, category_id, image_url, image_urls_json,
 			price, market_price, stock_quantity, stock_status, tags_json, selling_points_json,
 			recommend_reason, risk_notes_json, attributes_json, suitable_for_json,
 			not_suitable_for_json, description, status, sort_order, created_at, updated_at
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 100, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, JSON_ARRAY()), COALESCE(?, JSON_ARRAY()), COALESCE(?, JSON_ARRAY()), ?, 'active', 100, ?, ?)
 	`,
 		input.ProductID,
 		input.MerchantID,
@@ -1777,9 +1837,9 @@ func (s *MySQLStore) insertProduct(ctx context.Context, input domain.ProductUpse
 		mustJSON(input.SellingPoints),
 		input.RecommendReason,
 		mustJSON(input.RiskNotes),
-		mustJSON([]domain.ProductAttribute{}),
-		mustJSON([]string{}),
-		mustJSON([]string{}),
+		optionalProductArrayJSON(input.Attributes),
+		optionalProductArrayJSON(input.SuitableFor),
+		optionalProductArrayJSON(input.NotSuitableFor),
 		input.Description,
 		time.Now(),
 		time.Now(),
@@ -1791,8 +1851,11 @@ func (s *MySQLStore) insertProduct(ctx context.Context, input domain.ProductUpse
 }
 
 func (s *MySQLStore) upsertDefaultSKU(ctx context.Context, input domain.ProductUpsertInput) error {
+	return upsertDefaultSKUWith(ctx, s.db, input)
+}
+func upsertDefaultSKUWith(ctx context.Context, db sqlExecutor, input domain.ProductUpsertInput) error {
 	skuID := "sku_" + input.ProductID
-	_, err := s.db.ExecContext(ctx, `
+	_, err := db.ExecContext(ctx, `
 		INSERT INTO product_skus (sku_id, product_id, sku_name, price, stock_quantity, stock_status, specs_json, is_default, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?)
 		ON DUPLICATE KEY UPDATE sku_name = VALUES(sku_name), price = VALUES(price),
@@ -1806,15 +1869,36 @@ func (s *MySQLStore) upsertDefaultSKU(ctx context.Context, input domain.ProductU
 }
 
 func (s *MySQLStore) UpdateProduct(ctx context.Context, productID string, input domain.ProductUpsertInput) (domain.ProductDetail, bool) {
+	p, err := s.UpdateMerchantProduct(ctx, productID, input)
+	return p, err == nil
+}
+func (s *MySQLStore) UpdateMerchantProduct(ctx context.Context, productID string, input domain.ProductUpsertInput) (domain.ProductDetail, error) {
+	if err := input.ValidateDetails(); err != nil {
+		return domain.ProductDetail{}, err
+	}
 	input.ProductID = productID
 	normalized := normalizeProductInput(input)
-	result, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.ProductDetail{}, err
+	}
+	defer tx.Rollback()
+	if err = lockMerchant(ctx, tx, input.MerchantID); err != nil {
+		return domain.ProductDetail{}, err
+	}
+	if err = checkProduct(ctx, tx, input.MerchantID, productID); err != nil {
+		return domain.ProductDetail{}, err
+	}
+	if len(input.DocumentIDs) > 0 {
+		return domain.ProductDetail{}, RelationError("use_explicit_binding")
+	}
+	_, err = tx.ExecContext(ctx, `
 		UPDATE products
 		SET name = ?, brand = ?, category_id = ?, image_url = ?, image_urls_json = ?,
 			price = ?, market_price = ?, stock_quantity = ?, stock_status = ?,
 			tags_json = ?, selling_points_json = ?, recommend_reason = ?,
-			risk_notes_json = ?, attributes_json = ?, suitable_for_json = ?,
-			not_suitable_for_json = ?, description = ?, updated_at = ?
+			risk_notes_json = ?, attributes_json = COALESCE(?, attributes_json), suitable_for_json = COALESCE(?, suitable_for_json),
+			not_suitable_for_json = COALESCE(?, not_suitable_for_json), description = ?, updated_at = ?
 		WHERE product_id = ? AND merchant_id = ?
 	`,
 		normalized.Name,
@@ -1830,26 +1914,28 @@ func (s *MySQLStore) UpdateProduct(ctx context.Context, productID string, input 
 		mustJSON(normalized.SellingPoints),
 		normalized.RecommendReason,
 		mustJSON(normalized.RiskNotes),
-		mustJSON([]domain.ProductAttribute{}),
-		mustJSON([]string{}),
-		mustJSON([]string{}),
+		optionalProductArrayJSON(normalized.Attributes),
+		optionalProductArrayJSON(normalized.SuitableFor),
+		optionalProductArrayJSON(normalized.NotSuitableFor),
 		normalized.Description,
 		time.Now(),
 		productID,
 		normalized.MerchantID,
 	)
 	if err != nil {
-		return domain.ProductDetail{}, false
+		return domain.ProductDetail{}, err
 	}
-	affected, err := result.RowsAffected()
-	if err != nil || affected == 0 {
-		return domain.ProductDetail{}, false
+	if err = upsertDefaultSKUWith(ctx, tx, normalized); err != nil {
+		return domain.ProductDetail{}, err
 	}
-	if err := s.upsertDefaultSKU(ctx, normalized); err != nil {
-		return domain.ProductDetail{}, false
+	product, err := scanProductDetail(tx.QueryRowContext(ctx, productDetailSelect()+` WHERE p.product_id = ?`, productID))
+	if err != nil {
+		return domain.ProductDetail{}, err
 	}
-	product, ok := s.GetProduct(ctx, productID)
-	return product, ok
+	if err = tx.Commit(); err != nil {
+		return domain.ProductDetail{}, err
+	}
+	return product, nil
 }
 
 func (s *MySQLStore) UpdateProductStatus(ctx context.Context, merchantID string, productID string, status string) (domain.ProductDetail, bool) {
@@ -1900,67 +1986,56 @@ func (s *MySQLStore) GetCart(ctx context.Context, accountID string) domain.Cart 
 
 func (s *MySQLStore) AddCartItem(ctx context.Context, accountID string, productID string, skuID string, quantity int) (domain.Cart, bool) {
 	if quantity <= 0 {
+		// HTTP compatibility; Agent has strict validation before binding identity.
 		quantity = 1
 	}
-	if _, ok := s.GetProduct(ctx, productID); !ok {
-		return domain.Cart{}, false
-	}
-	// 前端可以只传商品 ID；未指定 SKU 时默认选择该商品的第一个 SKU。
-	if skuID == "" {
-		skuID = s.firstSKU(ctx, productID)
-	}
-	now := time.Now()
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO cart_items (cart_item_id, account_id, product_id, sku_id, quantity, selected, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, TRUE, ?, ?)
-		ON DUPLICATE KEY UPDATE
-			quantity = quantity + VALUES(quantity),
-			selected = TRUE,
-			updated_at = VALUES(updated_at)
-	`, nextID("cart"), accountID, productID, skuID, quantity, now, now)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Cart{}, false
 	}
-	return s.loadCart(ctx, accountID), true
+	defer tx.Rollback()
+	cart, ok := s.addCartItemTx(ctx, tx, accountID, productID, skuID, quantity)
+	if !ok {
+		return domain.Cart{}, false
+	}
+	cart.Savings = cartSavingsAdvice(ctx, tx, accountID, cart)
+	if tx.Commit() != nil {
+		return domain.Cart{}, false
+	}
+	return cart, true
 }
 
-func (s *MySQLStore) UpdateCartItem(ctx context.Context, accountID string, cartItemID string, quantity *int, selected *bool) (domain.Cart, bool) {
-	sets := make([]string, 0, 3)
-	args := make([]any, 0, 4)
-	if quantity != nil && *quantity > 0 {
-		sets = append(sets, "quantity = ?")
-		args = append(args, *quantity)
+func (s *MySQLStore) UpdateCartItem(ctx context.Context, accountID, cartItemID string, quantity *int, selected *bool) (domain.Cart, bool) {
+	// Preserve HTTP's legacy empty/nonpositive update behavior. Agent requests are strict.
+	if quantity != nil && *quantity <= 0 {
+		quantity = nil
 	}
-	if selected != nil {
-		sets = append(sets, "selected = ?")
-		args = append(args, *selected)
-	}
-	if len(sets) == 0 {
+	if quantity == nil && selected == nil {
 		return s.loadCart(ctx, accountID), true
 	}
-	sets = append(sets, "updated_at = ?")
-	args = append(args, time.Now(), cartItemID, accountID)
-	result, err := s.db.ExecContext(ctx, `UPDATE cart_items SET `+strings.Join(sets, ", ")+` WHERE cart_item_id = ? AND account_id = ?`, args...)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Cart{}, false
 	}
-	affected, err := result.RowsAffected()
-	if err != nil || affected == 0 {
+	defer tx.Rollback()
+	cart, ok := s.updateCartItemTx(ctx, tx, accountID, cartItemID, quantity, selected)
+	if !ok || tx.Commit() != nil {
 		return domain.Cart{}, false
 	}
-	return s.loadCart(ctx, accountID), true
+	return cart, true
 }
 
-func (s *MySQLStore) DeleteCartItem(ctx context.Context, accountID string, cartItemID string) (domain.Cart, bool) {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM cart_items WHERE cart_item_id = ? AND account_id = ?`, cartItemID, accountID)
+func (s *MySQLStore) DeleteCartItem(ctx context.Context, accountID, cartItemID string) (domain.Cart, bool) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Cart{}, false
 	}
-	affected, err := result.RowsAffected()
-	if err != nil || affected == 0 {
+	defer tx.Rollback()
+	cart, ok := s.deleteCartItemTx(ctx, tx, accountID, cartItemID)
+	if !ok || tx.Commit() != nil {
 		return domain.Cart{}, false
 	}
-	return s.loadCart(ctx, accountID), true
+	return cart, true
 }
 
 func (s *MySQLStore) CreateOrderFromCart(ctx context.Context, accountID string) ([]domain.Order, bool) {
@@ -1969,11 +2044,27 @@ func (s *MySQLStore) CreateOrderFromCart(ctx context.Context, accountID string) 
 		return nil, false
 	}
 	defer tx.Rollback()
+	orders, ok := s.createOrderFromCartTx(ctx, tx, accountID)
+	if !ok || tx.Commit() != nil {
+		return nil, false
+	}
+	return orders, true
+}
 
+// The caller owns the transaction, including stock, cart deletion and result persistence.
+func (s *MySQLStore) createOrderFromCartTx(ctx context.Context, tx *sql.Tx, accountID string) ([]domain.Order, bool) {
 	selected, ok := s.lockSelectedCartItems(ctx, tx, accountID)
 	if !ok || len(selected) == 0 {
 		return nil, false
 	}
+	if !validPricingItems(selected) {
+		return nil, false
+	}
+	promotions, ownedCoupons, _, err := readSavingsInputs(ctx, tx, accountID, true)
+	if err != nil {
+		return nil, false
+	}
+	pricing := calculateCartSavings(selected, promotions, ownedCoupons, time.Now())
 	for _, item := range selected {
 		if !s.reserveOrderStock(ctx, tx, item.ProductID, item.SkuID, item.Quantity) {
 			return nil, false
@@ -1987,16 +2078,19 @@ func (s *MySQLStore) CreateOrderFromCart(ctx context.Context, accountID string) 
 	}
 
 	orders := make([]domain.Order, 0, len(byMerchant))
-	for merchantID, items := range byMerchant {
+	merchantIDs := make([]string, 0, len(byMerchant))
+	for id := range byMerchant {
+		merchantIDs = append(merchantIDs, id)
+	}
+	sort.Strings(merchantIDs)
+	for _, merchantID := range merchantIDs {
+		items := byMerchant[merchantID]
 		orderID := nextID("ord")
-		total := 0.0
-		merchantName := ""
-		for _, item := range items {
-			price, _ := parseAmount(item.Price)
-			total += price * float64(item.Quantity)
-			merchantName = item.MerchantName
-		}
-		amount := fmt.Sprintf("%.2f", total)
+		plan := pricing.ByMerchant[merchantID]
+		merchantName := items[0].MerchantName
+		amount := centsString(plan.Total)
+		discount := centsString(plan.Discount)
+		payable := centsString(plan.Total - plan.Discount)
 		createdAt := time.Now()
 		orderNo := nextOrderNo(createdAt)
 		deadline := createdAt.Add(30 * time.Minute)
@@ -2007,14 +2101,14 @@ func (s *MySQLStore) CreateOrderFromCart(ctx context.Context, accountID string) 
 				payment_deadline_at, created_at, updated_at
 			)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, orderID, orderNo, accountID, merchantID, "pending_payment", amount, "0.00", amount, deadline, createdAt, createdAt); err != nil {
+		`, orderID, orderNo, accountID, merchantID, "pending_payment", amount, discount, payable, deadline, createdAt, createdAt); err != nil {
 			return nil, false
 		}
 		// 当前支付仍是内部模拟支付；保留 payments 表是为了让真实支付网关后续能无缝接入。
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO payments (payment_id, order_id, account_id, amount, status, method, expires_at, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, nextID("pay"), orderID, accountID, amount, "pending", "mock", deadline, createdAt, createdAt); err != nil {
+		`, nextID("pay"), orderID, accountID, payable, "pending", "mock", deadline, createdAt, createdAt); err != nil {
 			return nil, false
 		}
 		orderItems := make([]domain.OrderItem, 0, len(items))
@@ -2038,6 +2132,21 @@ func (s *MySQLStore) CreateOrderFromCart(ctx context.Context, accountID string) 
 			}
 			orderItems = append(orderItems, orderItem)
 		}
+		for index, line := range plan.Lines {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO order_discount_lines(order_id,line_no,type,source_id,name,amount) VALUES(?,?,?,?,?,?)`, orderID, index, line.Type, line.ID, line.Name, line.Amount); err != nil {
+				return nil, false
+			}
+		}
+		if plan.CouponID != "" {
+			result, err := tx.ExecContext(ctx, `UPDATE user_coupons SET status='used',order_id=?,used_at=? WHERE user_coupon_id=? AND account_id=? AND status='unused'`, orderID, createdAt, plan.CouponID, accountID)
+			if err != nil {
+				return nil, false
+			}
+			count, err := result.RowsAffected()
+			if err != nil || count != 1 {
+				return nil, false
+			}
+		}
 		orders = append(orders, domain.Order{
 			OrderID:           orderID,
 			OrderNo:           orderNo,
@@ -2046,8 +2155,9 @@ func (s *MySQLStore) CreateOrderFromCart(ctx context.Context, accountID string) 
 			MerchantName:      merchantName,
 			Status:            "pending_payment",
 			TotalAmount:       amount,
-			DiscountAmount:    "0.00",
-			PayAmount:         amount,
+			DiscountAmount:    discount,
+			DiscountLines:     plan.Lines,
+			PayAmount:         payable,
 			PaymentDeadlineAt: deadline,
 			Items:             orderItems,
 			CreatedAt:         createdAt,
@@ -2056,9 +2166,6 @@ func (s *MySQLStore) CreateOrderFromCart(ctx context.Context, accountID string) 
 	}
 	// 订单创建成功后清空已结算项，避免用户重复提交同一批购物车商品。
 	if _, err := tx.ExecContext(ctx, `DELETE FROM cart_items WHERE account_id = ? AND selected = TRUE`, accountID); err != nil {
-		return nil, false
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, false
 	}
 	return orders, true
@@ -2077,7 +2184,7 @@ func (s *MySQLStore) lockSelectedCartItems(ctx context.Context, tx *sql.Tx, acco
 			COALESCE(ps.price, p.price) AS price,
 			p.stock_status,
 			p.merchant_id,
-			m.name AS merchant_name
+			m.name AS merchant_name, p.category_id
 		FROM cart_items ci
 		JOIN products p ON p.product_id = ci.product_id AND p.status = 'active'
 		JOIN merchants m ON m.merchant_id = p.merchant_id
@@ -2104,7 +2211,7 @@ func (s *MySQLStore) lockSelectedCartItems(ctx context.Context, tx *sql.Tx, acco
 			&item.Price,
 			&item.StockStatus,
 			&item.MerchantID,
-			&item.MerchantName,
+			&item.MerchantName, &item.CategoryID,
 		); err != nil {
 			return nil, false
 		}
@@ -2201,139 +2308,97 @@ func (s *MySQLStore) GetOrder(ctx context.Context, accountID string, orderID str
 }
 
 func (s *MySQLStore) PayOrder(ctx context.Context, accountID string, orderID string, method string) (domain.Order, domain.Payment, bool) {
-	s.ExpirePendingOrders(ctx)
+	s.ExpirePendingOrders(ctx) // Retain the existing HTTP expiry behavior.
 	method = strings.TrimSpace(method)
 	if method == "" {
 		method = "mock_balance"
 	}
-	now := time.Now()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Order{}, domain.Payment{}, false
 	}
 	defer tx.Rollback()
-
-	var amount string
-	var deadline sql.NullTime
-	// 使用 FOR UPDATE 锁定订单行，避免同一订单被并发支付两次。
-	err = tx.QueryRowContext(ctx, `
-		SELECT pay_amount, payment_deadline_at
-		FROM orders
-		WHERE order_id = ? AND account_id = ? AND status = 'pending_payment'
-		FOR UPDATE
-	`, orderID, accountID).Scan(&amount, &deadline)
-	if err != nil {
+	order, payment, ok := s.payOrderTx(ctx, tx, accountID, orderID, method)
+	if !ok || tx.Commit() != nil {
 		return domain.Order{}, domain.Payment{}, false
 	}
-	// 锁内再次校验支付截止时间，处理查询和支付提交之间刚好过期的边界情况。
-	if deadline.Valid && now.After(deadline.Time) {
-		_, _ = tx.ExecContext(ctx, `
-			UPDATE orders SET status = 'closed_timeout', closed_at = ?, cancel_reason = '支付超时自动关闭', updated_at = ?
-			WHERE order_id = ?
-		`, now, now, orderID)
-		_, _ = tx.ExecContext(ctx, `
-			UPDATE payments SET status = 'expired', updated_at = ?
-			WHERE order_id = ? AND status = 'pending'
-		`, now, orderID)
-		_ = tx.Commit()
-		return domain.Order{}, domain.Payment{}, false
-	}
-	// 支付成功后订单进入待发货，真实接入支付渠道时这里应由支付回调驱动。
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE orders
-		SET status = 'pending_ship', paid_at = ?, updated_at = ?
-		WHERE order_id = ? AND account_id = ? AND status = 'pending_payment'
-	`, now, now, orderID, accountID); err != nil {
-		return domain.Order{}, domain.Payment{}, false
-	}
-	transactionNo := nextID("txn")
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE payments
-		SET status = 'success', method = ?, transaction_no = ?, paid_at = ?, updated_at = ?
-		WHERE order_id = ? AND account_id = ? AND status = 'pending'
-	`, method, transactionNo, now, now, orderID, accountID); err != nil {
-		return domain.Order{}, domain.Payment{}, false
-	}
-	if err := tx.Commit(); err != nil {
-		return domain.Order{}, domain.Payment{}, false
-	}
-	order, ok := s.GetOrder(ctx, accountID, orderID)
-	if !ok {
-		return domain.Order{}, domain.Payment{}, false
-	}
-	payment, _ := s.getLatestPayment(ctx, accountID, orderID)
 	return order, payment, true
 }
 
-func (s *MySQLStore) CancelOrder(ctx context.Context, accountID string, orderID string, reason string) (domain.Order, bool) {
+func (s *MySQLStore) CancelOrder(ctx context.Context, accountID, orderID, reason string) (domain.Order, bool) {
 	s.ExpirePendingOrders(ctx)
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		reason = "用户取消"
 	}
-	now := time.Now()
-	// 当前只允许用户取消待支付订单；已支付订单后续应走售后/退款流程。
-	result, err := s.db.ExecContext(ctx, `
-		UPDATE orders
-		SET status = 'canceled', closed_at = ?, cancel_reason = ?, updated_at = ?
-		WHERE order_id = ? AND account_id = ? AND status = 'pending_payment'
-	`, now, truncateRunes(reason, 256), now, orderID, accountID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Order{}, false
 	}
-	affected, err := result.RowsAffected()
-	if err != nil || affected == 0 {
+	defer tx.Rollback()
+	order, ok := s.cancelOrderTx(ctx, tx, accountID, orderID, truncateRunes(reason, 256))
+	if !ok || tx.Commit() != nil {
 		return domain.Order{}, false
 	}
-	_, _ = s.db.ExecContext(ctx, `
-		UPDATE payments SET status = 'failed', updated_at = ?
-		WHERE order_id = ? AND account_id = ? AND status = 'pending'
-	`, now, orderID, accountID)
-	return s.GetOrder(ctx, accountID, orderID)
+	return order, true
 }
 
-func (s *MySQLStore) ConfirmReceipt(ctx context.Context, accountID string, orderID string) (domain.Order, bool) {
+func (s *MySQLStore) ConfirmReceipt(ctx context.Context, accountID, orderID string) (domain.Order, bool) {
 	s.ExpirePendingOrders(ctx)
-	now := time.Now()
-	// 用户只能确认已发货订单，确认后进入 completed，之后才允许发布商品评价。
-	result, err := s.db.ExecContext(ctx, `
-		UPDATE orders
-		SET status = 'completed', completed_at = ?, updated_at = ?
-		WHERE order_id = ? AND account_id = ? AND status = 'shipped'
-	`, now, now, orderID, accountID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Order{}, false
 	}
-	affected, err := result.RowsAffected()
-	if err != nil || affected == 0 {
+	defer tx.Rollback()
+	order, ok := s.confirmReceiptTx(ctx, tx, accountID, orderID)
+	if !ok || tx.Commit() != nil {
 		return domain.Order{}, false
 	}
-	return s.GetOrder(ctx, accountID, orderID)
+	return order, true
 }
 
 func (s *MySQLStore) ExpirePendingOrders(ctx context.Context) int {
-	now := time.Now()
-	// 这是轻量的惰性过期机制：每次订单相关查询/操作都会顺手关闭超时待支付订单。
-	result, err := s.db.ExecContext(ctx, `
-		UPDATE orders
-		SET status = 'closed_timeout', closed_at = ?, cancel_reason = '支付超时自动关闭', updated_at = ?
-		WHERE status = 'pending_payment' AND payment_deadline_at IS NOT NULL AND payment_deadline_at < ?
-	`, now, now, now)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0
 	}
-	affected, err := result.RowsAffected()
-	if err != nil || affected == 0 {
+	defer tx.Rollback()
+	now := time.Now()
+	rows, err := tx.QueryContext(ctx, `SELECT order_id,account_id FROM orders WHERE status='pending_payment' AND payment_deadline_at IS NOT NULL AND payment_deadline_at < ? ORDER BY order_id FOR UPDATE`, now)
+	if err != nil {
 		return 0
 	}
-	// 订单超时后同步把仍处于 pending 的支付单标记为 expired，保持两张表状态一致。
-	_, _ = s.db.ExecContext(ctx, `
-		UPDATE payments p
-		JOIN orders o ON o.order_id = p.order_id
-		SET p.status = 'expired', p.updated_at = ?
-		WHERE p.status = 'pending' AND o.status = 'closed_timeout'
-	`, now)
-	return int(affected)
+	type expiredOrder struct{ id, account string }
+	expired := []expiredOrder{}
+	for rows.Next() {
+		var o expiredOrder
+		if err = rows.Scan(&o.id, &o.account); err != nil {
+			break
+		}
+		expired = append(expired, o)
+	}
+	if err == nil {
+		err = rows.Err()
+	}
+	rows.Close()
+	if err != nil {
+		return 0
+	}
+	for _, o := range expired {
+		if _, err = tx.ExecContext(ctx, `UPDATE orders SET status='closed_timeout',closed_at=?,cancel_reason='支付超时自动关闭',updated_at=? WHERE order_id=?`, now, now, o.id); err != nil {
+			return 0
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE payments SET status='expired',updated_at=? WHERE order_id=? AND status='pending'`, now, o.id); err != nil {
+			return 0
+		}
+		if err = releaseOrderCoupons(ctx, tx, o.account, o.id); err != nil {
+			return 0
+		}
+	}
+	if tx.Commit() != nil {
+		return 0
+	}
+	return len(expired)
 }
 
 func (s *MySQLStore) UpdateOrderStatus(ctx context.Context, merchantID string, orderID string, status string) (domain.Order, bool) {
@@ -2369,63 +2434,20 @@ func (s *MySQLStore) UpdateOrderStatus(ctx context.Context, merchantID string, o
 }
 
 func (s *MySQLStore) PreviewCartDiscount(ctx context.Context, accountID string) domain.DiscountPreview {
-	cart := s.loadCart(ctx, accountID)
-	total := 0.0
-	merchantTotals := make(map[string]float64)
-	// 优惠试算只基于购物车选中项，并同时维护整单金额和商家维度金额。
-	for _, item := range cart.Items {
-		if !item.Selected {
-			continue
-		}
-		price, _ := parseAmount(item.Price)
-		amount := price * float64(item.Quantity)
-		total += amount
-		merchantTotals[item.MerchantID] += amount
+	cart, err := loadCartWith(ctx, s.db, accountID)
+	if err != nil {
+		return domain.DiscountPreview{Status: "unavailable"}
 	}
-	lines := make([]domain.DiscountLine, 0)
-	discount := 0.0
-	now := time.Now()
-	for _, promotion := range s.ListPromotions(ctx, "") {
-		// 平台券按整单金额计算，商家券只按该商家的商品金额计算。
-		if promotion.Status != "active" || now.Before(promotion.StartAt) || now.After(promotion.EndAt) {
-			continue
-		}
-		base := total
-		if promotion.Scope == "merchant" {
-			base = merchantTotals[promotion.MerchantID]
-		}
-		lineAmount := discountAmountFor(base, promotion.Type, promotion.ThresholdAmount, promotion.DiscountAmount, promotion.DiscountRate)
-		if lineAmount <= 0 {
-			continue
-		}
-		discount += lineAmount
-		lines = append(lines, domain.DiscountLine{Type: "promotion", ID: promotion.PromotionID, Name: promotion.Name, Amount: fmt.Sprintf("%.2f", lineAmount)})
+	if !validPricingItems(cart.Items) {
+		return domain.DiscountPreview{Status: "unavailable"}
 	}
-	for _, userCoupon := range s.ListUserCoupons(ctx, accountID) {
-		// 这里只做试算，不会把优惠券置为 used；真正核销应放在支付/下单链路里。
-		if userCoupon.Status != "unused" || userCoupon.Coupon.Status != "active" || now.Before(userCoupon.Coupon.StartAt) || now.After(userCoupon.Coupon.EndAt) {
-			continue
-		}
-		base := total
-		if userCoupon.Coupon.Scope == "merchant" {
-			base = merchantTotals[userCoupon.Coupon.MerchantID]
-		}
-		lineAmount := discountAmountFor(base, userCoupon.Coupon.Type, userCoupon.Coupon.ThresholdAmount, userCoupon.Coupon.DiscountAmount, "0")
-		if lineAmount <= 0 {
-			continue
-		}
-		discount += lineAmount
-		lines = append(lines, domain.DiscountLine{Type: "coupon", ID: userCoupon.UserCouponID, Name: userCoupon.Coupon.Name, Amount: fmt.Sprintf("%.2f", lineAmount)})
+	promotions, owned, _, err := readSavingsInputs(ctx, s.db, accountID, false)
+	if err != nil {
+		return domain.DiscountPreview{TotalAmount: cart.Summary.TotalAmount, PayAmount: cart.Summary.TotalAmount, DiscountAmount: "0.00", Lines: []domain.DiscountLine{}, Status: "unavailable"}
 	}
-	if discount > total {
-		discount = total
-	}
-	return domain.DiscountPreview{
-		TotalAmount:    fmt.Sprintf("%.2f", total),
-		DiscountAmount: fmt.Sprintf("%.2f", discount),
-		PayAmount:      fmt.Sprintf("%.2f", total-discount),
-		Lines:          lines,
-	}
+	preview := calculateCartSavings(cart.Items, promotions, owned, time.Now()).Preview
+	preview.Status = "ok"
+	return preview
 }
 
 func (s *MySQLStore) ListPromotions(ctx context.Context, merchantID string) []domain.PromotionRule {
@@ -2629,54 +2651,17 @@ func (s *MySQLStore) ListUserCouponsPage(ctx context.Context, accountID string, 
 	return paginateSlice(items, page, pageSize), total
 }
 
-func (s *MySQLStore) ClaimCoupon(ctx context.Context, accountID string, couponID string) (domain.UserCoupon, bool) {
-	now := time.Now()
+func (s *MySQLStore) ClaimCoupon(ctx context.Context, accountID, couponID string) (domain.UserCoupon, bool) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.UserCoupon{}, false
 	}
 	defer tx.Rollback()
-	var coupon domain.Coupon
-	// 锁定优惠券行后再判断库存和每人限领，避免高并发下超发。
-	err = tx.QueryRowContext(ctx, `
-		SELECT coupon_id, name, scope, merchant_id, type, threshold_amount, discount_amount, total_count,
-			claimed_count, per_user_limit, start_at, end_at, status, created_at, updated_at
-		FROM coupons
-		WHERE coupon_id = ? AND status = 'active' AND start_at <= ? AND end_at >= ?
-		FOR UPDATE
-	`, couponID, now, now).Scan(&coupon.CouponID, &coupon.Name, &coupon.Scope, &coupon.MerchantID, &coupon.Type,
-		&coupon.ThresholdAmount, &coupon.DiscountAmount, &coupon.TotalCount, &coupon.ClaimedCount, &coupon.PerUserLimit,
-		&coupon.StartAt, &coupon.EndAt, &coupon.Status, &coupon.CreatedAt, &coupon.UpdatedAt)
-	if err != nil {
+	coupon, ok := s.claimCouponTx(ctx, tx, accountID, couponID)
+	if !ok || tx.Commit() != nil {
 		return domain.UserCoupon{}, false
 	}
-	if coupon.TotalCount > 0 && coupon.ClaimedCount >= coupon.TotalCount {
-		return domain.UserCoupon{}, false
-	}
-	var owned int
-	// 同一个用户对同一张券最多领取 per_user_limit 次。
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_coupons WHERE account_id = ? AND coupon_id = ?`, accountID, couponID).Scan(&owned); err != nil {
-		return domain.UserCoupon{}, false
-	}
-	if owned >= coupon.PerUserLimit {
-		return domain.UserCoupon{}, false
-	}
-	item := domain.UserCoupon{UserCouponID: nextID("uc"), CouponID: couponID, AccountID: accountID, Status: "unused", ClaimedAt: now, Coupon: coupon}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO user_coupons (user_coupon_id, coupon_id, account_id, status, claimed_at)
-		VALUES (?, ?, ?, ?, ?)
-	`, item.UserCouponID, item.CouponID, item.AccountID, item.Status, item.ClaimedAt); err != nil {
-		return domain.UserCoupon{}, false
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE coupons SET claimed_count = claimed_count + 1, updated_at = ? WHERE coupon_id = ?`, now, couponID); err != nil {
-		return domain.UserCoupon{}, false
-	}
-	if err := tx.Commit(); err != nil {
-		return domain.UserCoupon{}, false
-	}
-	coupon.ClaimedCount++
-	item.Coupon = coupon
-	return item, true
+	return coupon, true
 }
 
 func (s *MySQLStore) ListProductReviews(ctx context.Context, productID string) []domain.ProductReview {
@@ -2689,50 +2674,14 @@ func (s *MySQLStore) ListProductReviewsPage(ctx context.Context, productID strin
 	return s.listReviewsWithLimit(ctx, "WHERE r.product_id = ? AND r.status = 'visible'", pageSize, pageOffset(page, pageSize), productID), total
 }
 
-func (s *MySQLStore) CreateProductReview(ctx context.Context, accountID string, orderID string, orderItemID string, input domain.ProductReviewInput) (domain.ProductReview, bool) {
-	if input.Rating < 1 || input.Rating > 5 || strings.TrimSpace(input.Content) == "" {
-		return domain.ProductReview{}, false
-	}
-	var productID string
-	var skuID string
-	var status string
-	// 评价必须绑定到当前用户的已完成订单项，避免未购买商品被随意刷评价。
-	err := s.db.QueryRowContext(ctx, `
-		SELECT oi.product_id, oi.sku_id, o.status
-		FROM order_items oi
-		JOIN orders o ON o.order_id = oi.order_id
-		WHERE oi.order_item_id = ? AND oi.order_id = ? AND o.account_id = ?
-	`, orderItemID, orderID, accountID).Scan(&productID, &skuID, &status)
-	if err != nil || status != "completed" {
-		return domain.ProductReview{}, false
-	}
-	// tags 以 JSON 存储，便于前端做标签化展示，也方便后续扩展为结构化评价维度。
-	tagsJSON, err := json.Marshal(input.Tags)
+func (s *MySQLStore) CreateProductReview(ctx context.Context, accountID, orderID, orderItemID string, input domain.ProductReviewInput) (domain.ProductReview, bool) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.ProductReview{}, false
 	}
-	now := time.Now()
-	review := domain.ProductReview{
-		ReviewID:    nextID("rev"),
-		OrderID:     orderID,
-		OrderItemID: orderItemID,
-		ProductID:   productID,
-		SkuID:       skuID,
-		AccountID:   accountID,
-		Rating:      input.Rating,
-		Content:     strings.TrimSpace(input.Content),
-		Tags:        input.Tags,
-		Status:      "visible",
-		CreatedAt:   now,
-		UpdatedAt:   now,
-	}
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO product_reviews (
-			review_id, order_id, order_item_id, product_id, sku_id, account_id, rating, content, tags_json, status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, review.ReviewID, review.OrderID, review.OrderItemID, review.ProductID, review.SkuID, review.AccountID,
-		review.Rating, review.Content, string(tagsJSON), review.Status, review.CreatedAt, review.UpdatedAt)
-	if err != nil {
+	defer tx.Rollback()
+	review, ok := s.createProductReviewTx(ctx, tx, accountID, orderID, orderItemID, input)
+	if !ok || tx.Commit() != nil {
 		return domain.ProductReview{}, false
 	}
 	return review, true
@@ -2856,92 +2805,9 @@ func (s *MySQLStore) listReviewsQuery(ctx context.Context, where string, suffix 
 	return items
 }
 
-func (s *MySQLStore) SearchKnowledge(ctx context.Context, query string) []domain.Citation {
-	// RAG 入口会把自然语言查询转成默认召回计划；空结果时退回默认知识片段兜底。
-	plan := rag.DefaultRetrievalPlan(query)
-	items := s.SearchKnowledgeByPlan(ctx, plan)
-	if len(items) == 0 && query != "" {
-		return s.SearchKnowledgeByPlan(ctx, rag.DefaultRetrievalPlan(""))
-	}
-	return items
-}
-
-func (s *MySQLStore) SearchKnowledgeByPlan(ctx context.Context, plan rag.RetrievalPlan) []domain.Citation {
-	plan = rag.NormalizePlan(plan)
-	args := make([]any, 0, 8)
-	sqlQuery := `
-		SELECT chunk_id, title, snippet, source
-		FROM knowledge_chunks
-	`
-	terms := rag.QueryTerms(plan.Query)
-	if plan.Query != "" {
-		clauses := []string{`title LIKE ?`, `snippet LIKE ?`}
-		like := "%" + plan.Query + "%"
-		args = append(args, like, like)
-		// 轻量版本先用 MySQL LIKE 做关键词召回，后续可替换为向量库或混合检索。
-		for _, term := range terms {
-			clauses = append(clauses, `title LIKE ?`, `snippet LIKE ?`)
-			termLike := "%" + term + "%"
-			args = append(args, termLike, termLike)
-			if len(clauses) >= 14 {
-				break
-			}
-		}
-		sqlQuery += ` WHERE ` + strings.Join(clauses, ` OR `)
-	}
-	sqlQuery += ` ORDER BY sort_order, chunk_id LIMIT ?`
-	limit := plan.Recall.Keyword.TopN
-	if limit <= 0 {
-		limit = rag.DefaultKeywordTopN
-	}
-	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
-	candidates := make([]rag.Candidate, 0)
-	for rows.Next() {
-		var item domain.Citation
-		if err := rows.Scan(&item.ChunkID, &item.Title, &item.Snippet, &item.Source); err != nil {
-			return nil
-		}
-		candidates = append(candidates, rag.Candidate{
-			ChunkID: item.ChunkID,
-			Title:   item.Title,
-			Snippet: item.Snippet,
-			Source:  item.Source,
-		})
-	}
-	if s.vector != nil && s.vector.Enabled() && plan.Recall.Vector.Enabled {
-		if hits, err := s.vector.SearchKnowledge(ctx, plan.Query, plan.Recall.Vector.TopN); err == nil {
-			candidates = mergeCandidates(candidates, citationsToCandidates(s.knowledgeChunksByIDs(ctx, hitIDs(hits))))
-		}
-	}
-	// 召回后交给 rag 包做统一排序和摘要截断，避免存储层承载过多策略逻辑。
-	rankPlan := plan
-	rankPlan.Rerank.TopK = len(candidates)
-	ranked := rag.RankCandidates(rankPlan, candidates)
-	ranked = s.filterKnowledgeCandidatesByProductFacets(ctx, plan.Query, ranked)
-	if len(ranked) > plan.Rerank.TopK {
-		ranked = ranked[:plan.Rerank.TopK]
-	}
-	items := make([]domain.Citation, 0, len(ranked))
-	for _, item := range ranked {
-		items = append(items, domain.Citation{
-			ChunkID: item.ChunkID,
-			Title:   item.Title,
-			Snippet: rag.Snippet(item.Snippet, plan.Compress.MaxCharsPerChunk),
-			Source:  item.Source,
-		})
-	}
-	return items
-}
-
-func (s *MySQLStore) filterKnowledgeCandidatesByProductFacets(ctx context.Context, query string, candidates []rag.Candidate) []rag.Candidate {
+func (s *MySQLStore) filterKnowledgeCandidatesByProductFacets(ctx context.Context, query string, candidates []rag.Candidate) ([]rag.Candidate, error) {
 	if query == "" || len(candidates) == 0 {
-		return candidates
+		return candidates, nil
 	}
 	products := make(map[string]domain.ProductCard)
 	for _, candidate := range candidates {
@@ -2951,13 +2817,17 @@ func (s *MySQLStore) filterKnowledgeCandidatesByProductFacets(ctx context.Contex
 		if _, ok := products[candidate.Source]; ok {
 			continue
 		}
-		product, ok := s.GetProduct(ctx, candidate.Source)
-		if ok {
-			products[candidate.Source] = product.ProductCard
+		product, err := scanProductCard(s.db.QueryRowContext(ctx, productCardSelect()+` WHERE p.product_id = ?`, candidate.Source))
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
 		}
+		if err != nil {
+			return candidates, retrievalError("facet_read_failed")
+		}
+		products[candidate.Source] = product
 	}
 	if len(products) == 0 {
-		return candidates
+		return candidates, nil
 	}
 	items := make([]domain.ProductCard, 0, len(products))
 	for _, product := range products {
@@ -2965,7 +2835,7 @@ func (s *MySQLStore) filterKnowledgeCandidatesByProductFacets(ctx context.Contex
 	}
 	constraint := parseProductSearchConstraint(query, items)
 	if len(constraint.brands) == 0 && len(constraint.categories) == 0 {
-		return candidates
+		return candidates, nil
 	}
 	filtered := make([]rag.Candidate, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -2979,9 +2849,9 @@ func (s *MySQLStore) filterKnowledgeCandidatesByProductFacets(ctx context.Contex
 		}
 	}
 	if len(filtered) == 0 {
-		return candidates
+		return candidates, nil
 	}
-	return filtered
+	return filtered, nil
 }
 
 func (s *MySQLStore) ListMerchantDocuments(ctx context.Context, merchantID string) []domain.KnowledgeDocument {
@@ -3071,11 +2941,6 @@ func (s *MySQLStore) CreateMerchantDocument(ctx context.Context, input domain.Kn
 	if input.ContentHash == "" {
 		input.ContentHash = contentHash(input.Content)
 	}
-	if input.ContentHash != "" && !input.ForceReindex {
-		if existing, ok := s.getKnowledgeDocumentByHash(ctx, input.MerchantID, input.ContentHash); ok {
-			return existing, nil
-		}
-	}
 	chunks := rag.SplitDocument(input.Title, input.Content, input.DocType)
 	if len(chunks) == 0 {
 		chunks = []rag.ChunkDraft{{Title: input.Title, Content: input.Content, Snippet: rag.Snippet(input.Content, rag.DefaultSnippetRunes), SortOrder: 10}}
@@ -3103,20 +2968,51 @@ func (s *MySQLStore) CreateMerchantDocument(ctx context.Context, input domain.Kn
 		return domain.KnowledgeDocument{}, err
 	}
 	defer tx.Rollback()
+	if err = lockMerchant(ctx, tx, input.MerchantID); err != nil {
+		return domain.KnowledgeDocument{}, err
+	}
+	if input.ProductID != "" {
+		if err = checkProduct(ctx, tx, input.MerchantID, input.ProductID); err != nil {
+			return domain.KnowledgeDocument{}, err
+		}
+	}
+	if !input.ForceReindex {
+		var existingID string
+		e := tx.QueryRowContext(ctx, `SELECT document_id FROM knowledge_documents WHERE merchant_id=? AND content_hash=? AND content_hash<>'' ORDER BY created_at DESC,document_id DESC LIMIT 1 FOR UPDATE`, input.MerchantID, input.ContentHash).Scan(&existingID)
+		if e == nil {
+			if input.ProductID != "" {
+				if err = bindDocumentTx(ctx, tx, input.MerchantID, existingID, input.ProductID, nil); err != nil {
+					return domain.KnowledgeDocument{}, err
+				}
+			}
+			existing, err := readDocument(ctx, tx, input.MerchantID, existingID)
+			if err != nil {
+				return domain.KnowledgeDocument{}, err
+			}
+			if err = tx.Commit(); err != nil {
+				return domain.KnowledgeDocument{}, err
+			}
+			return existing, nil
+		}
+		if !errors.Is(e, sql.ErrNoRows) {
+			return domain.KnowledgeDocument{}, e
+		}
+	}
+
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO knowledge_documents (
-			document_id, merchant_id, title, doc_type, content, status, chunk_count, source_url, content_hash, metadata_json, created_at, updated_at
+			document_id, merchant_id, title, doc_type, content, status, chunk_count, source_url, content_hash, metadata_json, created_at, updated_at, product_id,product_link_state
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, document.DocumentID, document.MerchantID, document.Title, document.DocType, input.Content, document.Status, document.ChunkCount, document.SourceURL, document.ContentHash, metadataJSON, now, now)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?,''),?)
+	`, document.DocumentID, document.MerchantID, document.Title, document.DocType, input.Content, document.Status, document.ChunkCount, document.SourceURL, document.ContentHash, metadataJSON, now, now, input.ProductID, map[bool]string{true: "bound", false: "independent"}[input.ProductID != ""])
 	if err != nil {
 		return domain.KnowledgeDocument{}, fmt.Errorf("insert knowledge document: %w", err)
 	}
-	for _, chunk := range chunks {
+	for index, chunk := range chunks {
 		_, err = tx.ExecContext(ctx, `
-			INSERT INTO knowledge_chunks (chunk_id, title, snippet, source, sort_order, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-		`, nextID("ck"), chunk.Title, chunk.Snippet, document.DocumentID, chunk.SortOrder, now, now)
+   INSERT INTO knowledge_chunks (chunk_id, title, snippet, source, sort_order, created_at, updated_at, content, document_id, chunk_index, content_origin)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, nextID("ck"), chunk.Title, chunk.Snippet, document.DocumentID, chunk.SortOrder, now, now, chunk.Content, document.DocumentID, index, "document")
 		if err != nil {
 			return domain.KnowledgeDocument{}, fmt.Errorf("insert knowledge chunk: %w", err)
 		}
@@ -3124,6 +3020,7 @@ func (s *MySQLStore) CreateMerchantDocument(ctx context.Context, input domain.Kn
 	if err := tx.Commit(); err != nil {
 		return domain.KnowledgeDocument{}, err
 	}
+	document.ProductID = input.ProductID
 	return document, nil
 }
 
@@ -3199,24 +3096,25 @@ func (s *MySQLStore) GetStoredFile(ctx context.Context, fileID string) (domain.S
 func (s *MySQLStore) getRun(ctx context.Context, runID string) (domain.AgentRun, bool) {
 	var run domain.AgentRun
 	var status string
-	var blocksJSON, followupsJSON, segmentsJSON string
+	var blocksJSON, followupsJSON, segmentsJSON, generationJSON string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT run_id, session_id, message_id, account_id, status, trace_id, COALESCE(content, ''), COALESCE(CAST(blocks_json AS CHAR), ''), COALESCE(CAST(followups_json AS CHAR), ''), COALESCE(CAST(segments_json AS CHAR), ''), created_at, updated_at
+		SELECT run_id, session_id, message_id, account_id, status, trace_id, COALESCE(content, ''), COALESCE(CAST(blocks_json AS CHAR), ''), COALESCE(CAST(followups_json AS CHAR), ''), COALESCE(CAST(segments_json AS CHAR), ''), COALESCE(CAST(generation_json AS CHAR), ''), created_at, updated_at
 		FROM agent_runs
 		WHERE run_id = ?
-	`, runID).Scan(&run.RunID, &run.SessionID, &run.MessageID, &run.AccountID, &status, &run.TraceID, &run.Content, &blocksJSON, &followupsJSON, &segmentsJSON, &run.CreatedAt, &run.UpdatedAt)
+	`, runID).Scan(&run.RunID, &run.SessionID, &run.MessageID, &run.AccountID, &status, &run.TraceID, &run.Content, &blocksJSON, &followupsJSON, &segmentsJSON, &generationJSON, &run.CreatedAt, &run.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.AgentRun{}, false
 	}
 	run.Status = domain.RunStatus(status)
+	_ = json.Unmarshal([]byte(generationJSON), &run.Generation)
 	decodeRunJSON(&run, blocksJSON, followupsJSON, segmentsJSON)
 	return run, err == nil
 }
 
-func scanAgentRun(rows *sql.Rows) (domain.AgentRun, error) {
+func scanAgentRun(rows interface{ Scan(...any) error }) (domain.AgentRun, error) {
 	var item domain.AgentRun
 	var status string
-	var blocksJSON, followupsJSON, segmentsJSON string
+	var blocksJSON, followupsJSON, segmentsJSON, generationJSON string
 	err := rows.Scan(
 		&item.RunID,
 		&item.SessionID,
@@ -3228,10 +3126,12 @@ func scanAgentRun(rows *sql.Rows) (domain.AgentRun, error) {
 		&blocksJSON,
 		&followupsJSON,
 		&segmentsJSON,
+		&generationJSON,
 		&item.CreatedAt,
 		&item.UpdatedAt,
 	)
 	item.Status = domain.RunStatus(status)
+	_ = json.Unmarshal([]byte(generationJSON), &item.Generation)
 	decodeRunJSON(&item, blocksJSON, followupsJSON, segmentsJSON)
 	return item, err
 }
@@ -3239,7 +3139,7 @@ func scanAgentRun(rows *sql.Rows) (domain.AgentRun, error) {
 func scanAgentRunWithQueryTitle(rows *sql.Rows) (domain.AgentRun, error) {
 	var item domain.AgentRun
 	var status string
-	var blocksJSON, followupsJSON, segmentsJSON string
+	var blocksJSON, followupsJSON, segmentsJSON, generationJSON string
 	err := rows.Scan(
 		&item.RunID,
 		&item.SessionID,
@@ -3252,10 +3152,12 @@ func scanAgentRunWithQueryTitle(rows *sql.Rows) (domain.AgentRun, error) {
 		&blocksJSON,
 		&followupsJSON,
 		&segmentsJSON,
+		&generationJSON,
 		&item.CreatedAt,
 		&item.UpdatedAt,
 	)
 	item.Status = domain.RunStatus(status)
+	_ = json.Unmarshal([]byte(generationJSON), &item.Generation)
 	decodeRunJSON(&item, blocksJSON, followupsJSON, segmentsJSON)
 	return item, err
 }
@@ -3433,46 +3335,6 @@ func (s *MySQLStore) productCardMapByIDs(ctx context.Context, productIDs []strin
 	return byID
 }
 
-func (s *MySQLStore) knowledgeChunksByIDs(ctx context.Context, chunkIDs []string) []domain.Citation {
-	chunkIDs = uniqueTerms(chunkIDs, 100)
-	if len(chunkIDs) == 0 {
-		return nil
-	}
-	placeholders := strings.TrimRight(strings.Repeat("?,", len(chunkIDs)), ",")
-	args := make([]any, 0, len(chunkIDs))
-	for _, id := range chunkIDs {
-		args = append(args, id)
-	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT chunk_id, title, snippet, source
-		FROM knowledge_chunks
-		WHERE chunk_id IN (`+placeholders+`)
-	`, args...)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	items := make([]domain.Citation, 0)
-	for rows.Next() {
-		var item domain.Citation
-		if err := rows.Scan(&item.ChunkID, &item.Title, &item.Snippet, &item.Source); err != nil {
-			return nil
-		}
-		items = append(items, item)
-	}
-	byID := make(map[string]domain.Citation, len(items))
-	for _, item := range items {
-		byID[item.ChunkID] = item
-	}
-	ordered := make([]domain.Citation, 0, len(items))
-	for _, id := range chunkIDs {
-		if item, ok := byID[id]; ok {
-			ordered = append(ordered, item)
-		}
-	}
-	return ordered
-}
-
 func (s *MySQLStore) productVectorRows(ctx context.Context) []map[string]any {
 	rows, err := s.db.QueryContext(ctx, productDetailSelect()+` WHERE `+activeProductCardPredicate()+` ORDER BY p.product_id`)
 	if err != nil {
@@ -3599,7 +3461,7 @@ func (s *MySQLStore) productImageVectorRows(ctx context.Context) []map[string]an
 
 func (s *MySQLStore) knowledgeVectorRows(ctx context.Context) []map[string]any {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT chunk_id, title, snippet, source, sort_order
+		SELECT chunk_id, title, COALESCE(NULLIF(content, ''), snippet), source, sort_order
 		FROM knowledge_chunks
 		ORDER BY sort_order, chunk_id
 	`)
@@ -3649,10 +3511,15 @@ func (s *MySQLStore) firstSKU(ctx context.Context, productID string) string {
 }
 
 func (s *MySQLStore) loadCart(ctx context.Context, accountID string) domain.Cart {
-	rows, err := s.db.QueryContext(ctx, `
+	cart, _ := loadCartWith(ctx, s.db, accountID)
+	return cart
+}
+
+func loadCartWith(ctx context.Context, db operationReader, accountID string) (domain.Cart, error) {
+	rows, err := db.QueryContext(ctx, `
 		SELECT c.cart_item_id, c.product_id, c.sku_id, p.name, p.image_url,
 			COALESCE(ps.price, p.price), c.quantity, c.selected,
-			COALESCE(ps.stock_status, p.stock_status), p.merchant_id, m.name
+			COALESCE(ps.stock_status, p.stock_status), p.merchant_id, m.name, p.category_id
 		FROM cart_items c
 		JOIN products p ON p.product_id = c.product_id
 		JOIN merchants m ON m.merchant_id = p.merchant_id
@@ -3661,7 +3528,7 @@ func (s *MySQLStore) loadCart(ctx context.Context, accountID string) domain.Cart
 		ORDER BY c.created_at, c.cart_item_id
 	`, accountID)
 	if err != nil {
-		return domain.Cart{}
+		return domain.Cart{}, err
 	}
 	defer rows.Close()
 
@@ -3679,13 +3546,16 @@ func (s *MySQLStore) loadCart(ctx context.Context, accountID string) domain.Cart
 			&item.Selected,
 			&item.StockStatus,
 			&item.MerchantID,
-			&item.MerchantName,
+			&item.MerchantName, &item.CategoryID,
 		); err != nil {
-			return domain.Cart{}
+			return domain.Cart{}, err
 		}
 		items = append(items, item)
 	}
-	return buildCart(items)
+	if err := rows.Err(); err != nil {
+		return domain.Cart{}, err
+	}
+	return buildCart(items), nil
 }
 
 func (s *MySQLStore) listOrders(ctx context.Context, where string, args ...any) []domain.Order {
@@ -3754,6 +3624,10 @@ func (s *MySQLStore) listOrdersQuery(ctx context.Context, where string, suffix s
 		}
 		if completedAt.Valid {
 			order.CompletedAt = completedAt.Time
+		}
+		order.DiscountLines, err = orderDiscountLines(ctx, s.db, order.OrderID)
+		if err != nil {
+			return nil
 		}
 		order.Items = s.listOrderItems(ctx, order.OrderID)
 		orders = append(orders, order)
@@ -4040,6 +3914,11 @@ func productCardSelect() string {
 			p.name, p.brand, p.category_id, p.image_url, p.price, p.market_price,
 			p.stock_status, p.status, p.tags_json, p.selling_points_json, p.recommend_reason,
 			p.risk_notes_json
+	` + productCardFrom()
+}
+
+func productCardFrom() string {
+	return `
 		FROM products p
 		JOIN merchants m ON m.merchant_id = p.merchant_id
 		LEFT JOIN categories c ON c.category_id = p.category_id
@@ -4115,9 +3994,10 @@ type productSearchCandidate struct {
 }
 
 type productSearchConstraint struct {
-	terms      []string
-	brands     []string
-	categories []string
+	terms       []string
+	brands      []string
+	categories  []string
+	sportsShoes bool
 }
 
 func parseProductSearchConstraint(query string, items []domain.ProductCard) productSearchConstraint {
@@ -4141,6 +4021,13 @@ func parseProductSearchConstraint(query string, items []domain.ProductCard) prod
 			constraint.categories = append(constraint.categories, term)
 		}
 	}
+	// The catalog uses concrete footwear subtypes (running shoes, sneakers,
+	// basketball shoes) under a broad sports/clothing parent. A request for
+	// sports shoes must not admit every cheap item in that parent category.
+	if strings.Contains(lower, "运动鞋") && !containsAny(lower, "鞋垫", "鞋带", "鞋盒", "清洗", "清洁", "收纳", "配件", "袜子") {
+		constraint.sportsShoes = true
+		constraint.categories = []string{"运动鞋", "跑步鞋", "跑鞋", "篮球鞋", "板鞋", "休闲鞋", "训练鞋", "健步鞋", "网球鞋", "羽毛球鞋", "足球鞋", "男鞋", "女鞋", "sneakers", "trainers", "shoes", "footwear"}
+	}
 	return constraint
 }
 
@@ -4157,6 +4044,11 @@ func scoreProductSearchCandidate(item domain.ProductCard, constraint productSear
 		item.Brand,
 		item.CategoryID,
 	}, productSearchCategoryTerms(item)...), " "))
+	// Preserve minimal merchant-created records whose name is the only subtype
+	// evidence. Typed accessories must not borrow a shoe name from their title.
+	if constraint.sportsShoes && len(item.Tags) == 0 && len(item.SellingPoints) == 0 && !containsAny(strings.ToLower(item.Name), "鞋垫", "鞋带", "鞋盒", "清洗", "清洁", "收纳", "配件", "袜子") {
+		facetText += " " + strings.ToLower(item.Name)
+	}
 
 	if len(constraint.brands) > 0 && !containsAny(text, constraint.brands...) {
 		return 0, false
@@ -4317,7 +4209,8 @@ func citationsToCandidates(items []domain.Citation) []rag.Candidate {
 			ChunkID: item.ChunkID,
 			Title:   item.Title,
 			Snippet: item.Snippet,
-			Source:  item.Source,
+			Content: item.Content, ContentOrigin: item.ContentOrigin, DocumentID: item.DocumentID, ChunkIndex: item.ChunkIndex,
+			Source: item.Source,
 		})
 	}
 	return out
@@ -4362,6 +4255,15 @@ func mustJSON(input any) string {
 		return "null"
 	}
 	return string(payload)
+}
+
+// SQL NULL means preserve on update and default to [] on insert. JSON [] is
+// deliberately distinct and must reach the database as an explicit clear.
+func optionalProductArrayJSON[T any](input *[]T) any {
+	if input == nil {
+		return nil
+	}
+	return mustJSON(*input)
 }
 
 func normalizeProductInput(input domain.ProductUpsertInput) domain.ProductUpsertInput {

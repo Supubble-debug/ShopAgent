@@ -10,6 +10,13 @@ func RankCandidates(plan RetrievalPlan, candidates []Candidate) []Candidate {
 	terms := QueryTerms(plan.Query)
 	requiredTerms := append([]string{}, plan.Recall.Keyword.RequiredTerms...)
 	requiredTerms = append(requiredTerms, plan.Recall.Rule.RuleTerms...)
+	eligible := make([]Candidate, 0, len(candidates))
+	for _, candidate := range candidates {
+		if IdentityRelevant(plan.Query, candidate.Title+"\n"+candidate.Content+"\n"+candidate.Snippet) {
+			eligible = append(eligible, candidate)
+		}
+	}
+	candidates = eligible
 	for i := range candidates {
 		if candidates[i].Score == 0 {
 			candidates[i].Score = ScoreCandidateWithPlan(plan, candidates[i], terms, requiredTerms)
@@ -47,7 +54,7 @@ func ScoreCandidateWithPlan(plan RetrievalPlan, candidate Candidate, terms []str
 	if weights == nil {
 		weights = DefaultWeights()
 	}
-	text := strings.ToLower(candidate.Title + "\n" + candidate.Snippet)
+	text := strings.ToLower(candidate.Title + "\n" + candidate.Snippet + "\n" + candidate.Content)
 	if len(terms) == 0 && len(requiredTerms) == 0 {
 		return 0.1
 	}

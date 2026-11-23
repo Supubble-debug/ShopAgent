@@ -31,6 +31,16 @@ func NewClient(cfg Config, embedder Embedder) *Client {
 	}
 }
 
+func (c *Client) Configured() bool { return c != nil && c.cfg.Enabled }
+
+type SearchStageError struct {
+	Code string
+	Err  error
+}
+
+func (e *SearchStageError) Error() string { return e.Code }
+func (e *SearchStageError) Unwrap() error { return e.Err }
+
 func (c *Client) Enabled() bool {
 	return c != nil && c.cfg.Enabled && c.ready
 }
@@ -360,11 +370,21 @@ func (c *Client) search(ctx context.Context, collection string, idField string, 
 	if limit <= 0 {
 		limit = c.cfg.VectorTopN
 	}
+	if c.embedder == nil {
+		return nil, &SearchStageError{Code: "embedding_failed"}
+	}
 	embedding, err := c.embedder.EmbedText(ctx, []string{query})
 	if err != nil {
-		return nil, err
+		return nil, &SearchStageError{Code: "embedding_failed", Err: err}
 	}
-	return c.searchVector(ctx, collection, idField, embedding[0], limit, outputFields)
+	if len(embedding) == 0 || len(embedding[0]) == 0 {
+		return nil, &SearchStageError{Code: "embedding_empty"}
+	}
+	hits, err := c.searchVector(ctx, collection, idField, embedding[0], limit, outputFields)
+	if err != nil {
+		return nil, &SearchStageError{Code: "vector_search_failed", Err: err}
+	}
+	return hits, nil
 }
 
 func (c *Client) searchVector(ctx context.Context, collection string, idField string, vector []float32, limit int, outputFields []string) ([]SearchHit, error) {
@@ -395,6 +415,9 @@ func (c *Client) searchVector(ctx context.Context, collection string, idField st
 	}
 	if err := c.post(ctx, "/v2/vectordb/entities/search", payload, &result); err != nil {
 		return nil, err
+	}
+	if result.Code != 0 && result.Code != 200 {
+		return nil, errors.New("vector service rejected search")
 	}
 	hits := make([]SearchHit, 0, len(result.Data))
 	for _, row := range result.Data {

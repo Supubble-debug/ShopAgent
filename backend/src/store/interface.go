@@ -38,7 +38,15 @@ type Store interface {
 	DeleteSession(ctx context.Context, accountID string, sessionID string) bool
 	CreateUserMessage(ctx context.Context, input domain.UserMessage) (domain.UserMessage, bool, error)
 	CreateRun(ctx context.Context, accountID string, sessionID string, messageID string) (domain.AgentRun, bool, error)
+	CreateTextRun(ctx context.Context, accountID, sessionID, messageID string) (domain.AgentRun, bool, error)
+	CommitRunOutput(ctx context.Context, snapshot domain.AgentRun, events []domain.SSEEvent, terminal bool) error
+	ReadRunOutput(ctx context.Context, accountID, runID string, after int64) (domain.RunOutput, error)
+	CancelTextRun(ctx context.Context, accountID, runID string) (domain.AgentRun, error)
+	MaintainRunOutput(ctx context.Context) error
 	UpdateRunStatus(ctx context.Context, accountID string, runID string, status domain.RunStatus) (domain.AgentRun, bool)
+	GetAgentRun(ctx context.Context, accountID, runID string) (domain.AgentRun, bool)
+	UpdateRunDelivery(ctx context.Context, accountID, runID, delivery string) error
+	FinalizeRun(ctx context.Context, accountID string, runID string, status domain.RunStatus, content, blocks, followups, segments string, generation domain.GenerationSummary) (domain.AgentRun, error)
 	UpdateRunResult(ctx context.Context, accountID string, runID string, content string, blocksJSON string, followupsJSON string, segmentsJSON string) bool
 	ListRecentConversationRecords(ctx context.Context, accountID string, sessionID string, since time.Time, limit int) []domain.ConversationRecord
 	IsRunCanceled(ctx context.Context, runID string) bool
@@ -74,6 +82,10 @@ type Store interface {
 	ListProductSKUs(ctx context.Context, productID string) []domain.ProductSKU
 
 	// 购物车、订单和虚拟支付。
+	PlanCartUpdates(ctx context.Context, accountID, runID, cartItemID, mode string) (domain.ToolActionPlan, error)
+	PrepareActionOperation(ctx context.Context, accountID, runID, actionRef string, request domain.ToolWriteRequest) (domain.ToolOperation, error)
+	PrepareToolOperation(ctx context.Context, accountID, runID, operationID string, request domain.ToolWriteRequest) (domain.ToolOperation, error)
+	ExecuteToolOperation(ctx context.Context, operation domain.ToolOperation) (domain.ToolOperationResult, error)
 	GetCart(ctx context.Context, accountID string) domain.Cart
 	AddCartItem(ctx context.Context, accountID string, productID string, skuID string, quantity int) (domain.Cart, bool)
 	UpdateCartItem(ctx context.Context, accountID string, cartItemID string, quantity *int, selected *bool) (domain.Cart, bool)
@@ -115,12 +127,17 @@ type Store interface {
 
 	// RAG 知识库。
 	VectorIndexStatus(ctx context.Context) domain.VectorIndexStatus
-	SearchKnowledge(ctx context.Context, query string) []domain.Citation
-	SearchKnowledgeByPlan(ctx context.Context, plan rag.RetrievalPlan) []domain.Citation
+	SearchKnowledge(ctx context.Context, query string) (domain.RetrievalResult, error)
+	SearchKnowledgeByPlan(ctx context.Context, plan rag.RetrievalPlan) (domain.RetrievalResult, error)
 	ListMerchantDocuments(ctx context.Context, merchantID string) []domain.KnowledgeDocument
 	ListMerchantDocumentsPage(ctx context.Context, merchantID string, page int, pageSize int) ([]domain.KnowledgeDocument, int)
 	ListAllDocuments(ctx context.Context) []domain.KnowledgeDocument
 	ListAllDocumentsPage(ctx context.Context, page int, pageSize int) ([]domain.KnowledgeDocument, int)
+	ListMerchantProducts(ctx context.Context, merchantID, keyword string) ([]domain.ProductDetail, error)
+	MerchantDocuments(ctx context.Context, merchantID, productID string) ([]domain.KnowledgeDocument, error)
+	MerchantDocument(ctx context.Context, merchantID, documentID string) (domain.KnowledgeDocument, error)
+	BindDocument(ctx context.Context, merchantID, documentID, productID string, expected *string) (domain.KnowledgeDocument, error)
+	UpdateMerchantProduct(ctx context.Context, productID string, input domain.ProductUpsertInput) (domain.ProductDetail, error)
 	CreateMerchantDocument(ctx context.Context, input domain.KnowledgeDocumentInput) (domain.KnowledgeDocument, error)
 
 	// 文件与对象存储。
