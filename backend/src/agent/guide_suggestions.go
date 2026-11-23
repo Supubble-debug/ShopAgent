@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/LYP-leo/xzxg-shop/backend/src/configcenter"
+	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
 )
 
 type GuideSuggestionCandidate struct {
@@ -53,7 +54,7 @@ func (r *Runtime) GenerateGuideSuggestions(ctx context.Context, request GuideSug
 	model := r.modelForRole(ctx, "guide_suggestions", r.llm.SmallModel())
 	callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	content, err := r.llm.Complete(callCtx, model, messages, 0.2)
+	content, err := r.completeForRole(callCtx, domain.AgentRun{}, "guide_suggestions", model, messages, 0.2)
 	if err != nil {
 		return nil, err
 	}

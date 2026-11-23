@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
 	"github.com/LYP-leo/xzxg-shop/backend/src/imagevector"
+	"github.com/LYP-leo/xzxg-shop/backend/src/memorytext"
 	"github.com/LYP-leo/xzxg-shop/backend/src/objectstore"
 	"github.com/LYP-leo/xzxg-shop/backend/src/rag"
 )
@@ -46,7 +49,10 @@ const (
 	relevanceNoMatch = "no_match"
 )
 
+const toolPlanCartUpdates = "plan_cart_updates"
+
 type reactAction struct {
+	ActionRef string          `json:"action_ref,omitempty"`
 	Type      string          `json:"type"`
 	Tool      string          `json:"tool,omitempty"`
 	Skill     string          `json:"skill,omitempty"`
@@ -62,23 +68,33 @@ type reactBlock struct {
 }
 
 type toolObservation struct {
-	Tool                string              `json:"tool"`
-	OK                  bool                `json:"ok"`
-	Message             string              `json:"message,omitempty"`
-	Result              map[string]any      `json:"result,omitempty"`
-	ProductIDs          []string            `json:"product_ids,omitempty"`
-	CandidateProductIDs []string            `json:"candidate_product_ids,omitempty"`
-	DroppedProductIDs   []string            `json:"dropped_product_ids,omitempty"`
-	ChunkIDs            []string            `json:"chunk_ids,omitempty"`
-	RelevanceStatus     string              `json:"relevance_status,omitempty"`
-	RelevanceReason     string              `json:"relevance_reason,omitempty"`
-	Blocks              []domain.AgentBlock `json:"blocks,omitempty"`
-	Cart                *domain.Cart        `json:"-"`
-	Orders              []domain.Order      `json:"-"`
-	DurationMS          int64               `json:"duration_ms"`
+	Tool                string                 `json:"tool"`
+	OK                  bool                   `json:"ok"`
+	Message             string                 `json:"message,omitempty"`
+	Error               *toolArgumentError     `json:"error,omitempty"`
+	Operation           *toolOperationMetadata `json:"operation,omitempty"`
+	Result              map[string]any         `json:"result,omitempty"`
+	ProductIDs          []string               `json:"product_ids,omitempty"`
+	CandidateProductIDs []string               `json:"candidate_product_ids,omitempty"`
+	DroppedProductIDs   []string               `json:"dropped_product_ids,omitempty"`
+	ChunkIDs            []string               `json:"chunk_ids,omitempty"`
+	RelevanceStatus     string                 `json:"relevance_status,omitempty"`
+	RelevanceReason     string                 `json:"relevance_reason,omitempty"`
+	Blocks              []domain.AgentBlock    `json:"blocks,omitempty"`
+	Cart                *domain.Cart           `json:"-"`
+	Orders              []domain.Order         `json:"-"`
+	recommendations     []domain.ProductCard
+	excludedProducts    []excludedProduct
+	DurationMS          int64 `json:"duration_ms"`
 }
 
 type toolExecutionContext struct {
+	// Server-only retry metadata; never populated from model/business arguments.
+	OperationID          string
+	ActionRef            string
+	ExpectedAddQuantity  *int
+	TrustedDocumentTitle string
+	KnowledgeBudget      *rag.EvidenceBudget
 	AllowedAddProductIDs map[string]bool
 	Attachments          []domain.Attachment
 }
@@ -104,7 +120,7 @@ type productSearchStructuredArguments struct {
 
 type ProductSearchEvalRequest struct {
 	Query              string                 `json:"query"`
-	Limit              int                    `json:"limit"`
+	Limit              int                    `json:"limit,omitempty"`
 	Constraints        productSearchArguments `json:"constraints,omitempty"`
 	Negative           productSearchArguments `json:"negative,omitempty"`
 	RerankModelEnabled *bool                  `json:"rerank_model_enabled,omitempty"`
@@ -112,21 +128,39 @@ type ProductSearchEvalRequest struct {
 }
 
 type ProductSearchEvalResult struct {
-	Query               string   `json:"query"`
-	ProductIDs          []string `json:"product_ids"`
-	CandidateProductIDs []string `json:"candidate_product_ids"`
-	DroppedProductIDs   []string `json:"dropped_product_ids"`
-	RelevanceStatus     string   `json:"relevance_status"`
-	RelevanceReason     string   `json:"relevance_reason"`
-	DurationMS          int64    `json:"duration_ms"`
-	Items               []any    `json:"items"`
-	Rerank              any      `json:"rerank,omitempty"`
+	OK                  bool               `json:"ok"`
+	Error               *toolArgumentError `json:"error,omitempty"`
+	Message             string             `json:"message,omitempty"`
+	Query               string             `json:"query"`
+	ProductIDs          []string           `json:"product_ids"`
+	CandidateProductIDs []string           `json:"candidate_product_ids"`
+	DroppedProductIDs   []string           `json:"dropped_product_ids"`
+	RelevanceStatus     string             `json:"relevance_status"`
+	RelevanceReason     string             `json:"relevance_reason"`
+	DurationMS          int64              `json:"duration_ms"`
+	Items               []any              `json:"items"`
+	Rerank              any                `json:"rerank,omitempty"`
 }
 
 func (r *Runtime) EvaluateProductSearch(ctx context.Context, run domain.AgentRun, request ProductSearchEvalRequest) ProductSearchEvalResult {
-	payload, _ := json.Marshal(request)
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return ProductSearchEvalResult{Error: &toolArgumentError{Code: "invalid_json", Field: "$", Reason: "内部评测参数无法编码"}}
+	}
+	return r.EvaluateProductSearchArguments(ctx, run, payload)
+}
+
+// Raw callers retain presence/type information; an explicit 0 cannot disappear
+// via the typed internal request's omitempty default.
+func (r *Runtime) EvaluateProductSearchArguments(ctx context.Context, run domain.AgentRun, raw json.RawMessage) ProductSearchEvalResult {
 	startedAt := time.Now()
-	observation := r.toolSearchProducts(ctx, run, payload)
+	args, argumentErr := decodeReadToolArguments(toolSearchProducts, raw)
+	var observation toolObservation
+	if argumentErr != nil {
+		observation = argumentFailure(toolSearchProducts, argumentErr)
+	} else {
+		observation = r.toolSearchProducts(ctx, run, raw)
+	}
 	items := []any{}
 	if rawItems, ok := observation.Result["items"].([]map[string]any); ok {
 		for _, item := range rawItems {
@@ -139,7 +173,8 @@ func (r *Runtime) EvaluateProductSearch(ctx context.Context, run domain.AgentRun
 		duration = time.Since(startedAt).Milliseconds()
 	}
 	return ProductSearchEvalResult{
-		Query:               strings.TrimSpace(request.Query),
+		OK: observation.OK, Error: observation.Error, Message: observation.Message,
+		Query:               args.Query,
 		ProductIDs:          observation.ProductIDs,
 		CandidateProductIDs: observation.CandidateProductIDs,
 		DroppedProductIDs:   observation.DroppedProductIDs,
@@ -182,6 +217,12 @@ func addProductIDsToSet(set map[string]bool, ids ...string) {
 }
 
 func (r *Runtime) executeTool(ctx context.Context, run domain.AgentRun, call reactAction, execCtx toolExecutionContext) toolObservation {
+	ctx = context.WithValue(ctx, toolOperationContextKey{}, toolOperationScope{AccountID: run.AccountID, RunID: run.RunID, OperationID: execCtx.OperationID, ActionRef: call.ActionRef, ExpectedAddQuantity: execCtx.ExpectedAddQuantity})
+	if execCtx.ActionRef != "" {
+		scope := ctx.Value(toolOperationContextKey{}).(toolOperationScope)
+		scope.ActionRef = execCtx.ActionRef
+		ctx = context.WithValue(ctx, toolOperationContextKey{}, scope)
+	}
 	startedAt := time.Now()
 	tool := strings.TrimSpace(call.Tool)
 	observation := toolObservation{Tool: tool, OK: false}
@@ -199,14 +240,25 @@ func (r *Runtime) executeTool(ctx context.Context, run domain.AgentRun, call rea
 	}
 
 	switch tool {
+	case toolPlanCartUpdates:
+		observation = r.toolPlanCartUpdates(ctx, run.AccountID, call.Arguments)
 	case toolSearchProducts:
 		observation = r.toolSearchProducts(ctx, run, call.Arguments)
 	case toolSearchImage:
 		observation = r.toolSearchImageProducts(ctx, run, call.Arguments, execCtx.Attachments)
 	case toolSearchKnowledge:
-		observation = r.toolSearchKnowledge(ctx, call.Arguments)
+		raw := call.Arguments
+		if execCtx.TrustedDocumentTitle != "" {
+			var err *toolArgumentError
+			raw, err = documentScopedArguments(raw, execCtx.TrustedDocumentTitle)
+			if err != nil {
+				observation = argumentFailure(toolSearchKnowledge, err)
+				break
+			}
+		}
+		observation = r.toolSearchKnowledgeWithBudget(ctx, raw, execCtx.KnowledgeBudget)
 	case toolGetCart:
-		observation = r.toolGetCart(ctx, run.AccountID)
+		observation = r.toolGetCart(ctx, run.AccountID, call.Arguments)
 	case toolAddCartItem:
 		observation = r.toolAddCartItem(ctx, run.AccountID, call.Arguments, execCtx.AllowedAddProductIDs)
 	case toolUpdateCartItem:
@@ -214,7 +266,7 @@ func (r *Runtime) executeTool(ctx context.Context, run domain.AgentRun, call rea
 	case toolDeleteCartItem:
 		observation = r.toolDeleteCartItem(ctx, run.AccountID, call.Arguments)
 	case toolCheckout:
-		observation = r.toolCheckout(ctx, run.AccountID)
+		observation = r.toolCheckout(ctx, run.AccountID, call.Arguments)
 	case toolListOrders:
 		observation = r.toolListOrders(ctx, run.AccountID, call.Arguments)
 	case toolGetOrder:
@@ -226,7 +278,7 @@ func (r *Runtime) executeTool(ctx context.Context, run domain.AgentRun, call rea
 	case toolConfirmReceipt:
 		observation = r.toolConfirmReceipt(ctx, run.AccountID, call.Arguments)
 	case toolPreviewDiscount:
-		observation = r.toolPreviewDiscount(ctx, run.AccountID)
+		observation = r.toolPreviewDiscount(ctx, run.AccountID, call.Arguments)
 	case toolListCoupons:
 		observation = r.toolListCoupons(ctx, run.AccountID, call.Arguments)
 	case toolListUserCoupons:
@@ -248,29 +300,27 @@ func (r *Runtime) executeTool(ctx context.Context, run domain.AgentRun, call rea
 }
 
 func (r *Runtime) toolSearchImageProducts(ctx context.Context, run domain.AgentRun, raw json.RawMessage, attachments []domain.Attachment) toolObservation {
-	var args struct {
-		FileID    string `json:"file_id"`
-		ObjectKey string `json:"object_key"`
-		ImageURL  string `json:"image_url"`
-		Limit     int    `json:"limit"`
+	args, argumentErr := decodeReadToolArguments(toolSearchImage, raw)
+	if argumentErr != nil {
+		return argumentFailure(toolSearchImage, argumentErr)
 	}
-	_ = json.Unmarshal(raw, &args)
-	args.FileID = strings.TrimSpace(args.FileID)
-	args.ObjectKey = strings.TrimSpace(args.ObjectKey)
-	args.ImageURL = strings.TrimSpace(args.ImageURL)
-	normalizeImageToolSource(&args.FileID, &args.ObjectKey, &args.ImageURL)
-	if args.FileID == "" && args.ObjectKey == "" && args.ImageURL == "" {
-		if source := firstImageAttachment(attachments); source != nil {
-			args.FileID = source.FileID
-			args.ObjectKey = source.ObjectKey
-			args.ImageURL = source.ImageURL
+	sources := []imageToolSource{}
+	for _, attachment := range attachments {
+		if attachment.Type != "image" {
+			continue
 		}
+		fileID := strings.TrimSpace(attachment.FileID)
+		if fileID == "" {
+			fileID = strings.TrimSpace(attachment.AttachmentID)
+		}
+		sources = append(sources, imageToolSource{FileID: fileID, ObjectKey: strings.TrimSpace(attachment.ObjectKey), ImageURL: strings.TrimSpace(attachment.URL)})
 	}
-	if args.FileID == "" && args.ObjectKey == "" && args.ImageURL == "" {
-		return toolObservation{Tool: toolSearchImage, Message: "没有可检索的图片；请先上传图片或提供 image_url"}
+	args, argumentErr = resolveReadImageSource(args, sources)
+	if argumentErr != nil {
+		return argumentFailure(toolSearchImage, argumentErr)
 	}
+	limit := args.Limit
 
-	limit := clampLimit(args.Limit, 5, 10)
 	embeddingStartedAt := time.Now()
 	vector, err := r.imageVectorFromToolArgs(ctx, args.FileID, args.ObjectKey, args.ImageURL)
 	embeddingMS := time.Since(embeddingStartedAt).Milliseconds()
@@ -340,7 +390,13 @@ func (r *Runtime) toolSearchImageProducts(ctx context.Context, run domain.AgentR
 }
 
 func (r *Runtime) imageVectorFromToolArgs(ctx context.Context, fileID string, objectKey string, imageURL string) ([]float32, error) {
-	embedder := imagevector.NewEmbedderFromMap(r.configs.GetMap(ctx), "")
+	var embedder imagevector.Embedder
+	if r.imageTools != nil {
+		embedder = r.imageTools.Embedder
+	}
+	if embedder == nil {
+		embedder = imagevector.NewEmbedderFromMap(r.configs.GetMap(ctx), "")
+	}
 	if fileID != "" {
 		fileMeta, ok := r.store.GetStoredFile(ctx, fileID)
 		if !ok {
@@ -349,11 +405,17 @@ func (r *Runtime) imageVectorFromToolArgs(ctx context.Context, fileID string, ob
 		objectKey = fileMeta.ObjectKey
 	}
 	if objectKey != "" {
-		storage, err := objectstore.NewMinIOFromConfig(r.configs.GetMap(ctx))
-		if err != nil {
-			return nil, err
+		readObject := func(ctx context.Context, key string) (io.ReadCloser, error) {
+			storage, err := objectstore.NewMinIOFromConfig(r.configs.GetMap(ctx))
+			if err != nil {
+				return nil, err
+			}
+			return storage.Get(ctx, key)
 		}
-		object, err := storage.Get(ctx, objectKey)
+		if r.imageTools != nil && r.imageTools.ReadObject != nil {
+			readObject = r.imageTools.ReadObject
+		}
+		object, err := readObject(ctx, objectKey)
 		if err != nil {
 			return nil, err
 		}
@@ -403,12 +465,19 @@ func fileIDFromAPIFileURL(raw string) string {
 	if raw == "" {
 		return ""
 	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	if parsed.IsAbs() && ((parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "") {
+		return ""
+	}
 	const marker = "/api/v1/files/"
-	index := strings.Index(raw, marker)
+	index := strings.Index(parsed.Path, marker)
 	if index < 0 {
 		return ""
 	}
-	rest := raw[index+len(marker):]
+	rest := parsed.Path[index+len(marker):]
 	if cut := strings.IndexAny(rest, "?#/"); cut >= 0 {
 		rest = rest[:cut]
 	}
@@ -419,150 +488,176 @@ func fileIDFromAPIFileURL(raw string) string {
 	return ""
 }
 
-func (r *Runtime) toolSearchProducts(ctx context.Context, run domain.AgentRun, raw json.RawMessage) toolObservation {
-	var args struct {
-		Query              string                 `json:"query"`
-		Limit              int                    `json:"limit"`
-		Constraints        productSearchArguments `json:"constraints"`
-		Negative           productSearchArguments `json:"negative"`
-		RerankModelEnabled *bool                  `json:"rerank_model_enabled,omitempty"`
-		LLMFilterEnabled   *bool                  `json:"llm_filter_enabled,omitempty"`
+func (r *Runtime) toolSearchProducts(ctx context.Context, run domain.AgentRun, raw json.RawMessage) (observation toolObservation) {
+	// 工具参数校验先于商品检索。
+	ctx = withPreferenceState(ctx)
+	args, err := decodeReadToolArguments(toolSearchProducts, raw)
+	if err != nil {
+		return argumentFailure(toolSearchProducts, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	args.Query = strings.TrimSpace(args.Query)
-	if args.Query == "" {
-		return toolObservation{Tool: toolSearchProducts, Message: "query 不能为空"}
+	categories := r.productCategoryTree(ctx)
+	sources, exclusions, negative := r.productNegative(ctx, run, categories)
+	targets := productInquiryTargets(sources.Current.Content)
+	query, selection, querySelectionErr := selectProductSearchQuery(ctx, run, sources.Current, categories, targets, args.Query)
+	var categoryScope productCategoryScope
+	searchStatus := "not_executed"
+	if selection.UserScope != "" {
+		defer func() {
+			attachRecommendationSearch(&observation, selection, categoryScope, searchStatus)
+		}()
 	}
-	limit := clampLimit(args.Limit, 5, 10)
-	configValues := map[string]string{}
-	if r.configs != nil {
-		configValues = r.configs.GetMap(ctx)
+	if querySelectionErr != nil {
+		return argumentFailure(toolSearchProducts, querySelectionErr)
 	}
-	initialVectorLimit := intFromMap(configValues, "retrieval.product.initial_vector_limit", 80)
-	products := r.store.SearchProductsLimit(ctx, args.Query, initialVectorLimit)
-	candidateProductIDs := productCardIDs(products)
-	structured := normalizeProductSearchArguments(args.Constraints, args.Negative)
-	products, negativeDropped := filterProductsByStructuredNegative(products, structured.Negative)
-	if len(products) == 0 && len(candidateProductIDs) > 0 {
-		return toolObservation{
-			Tool:                toolSearchProducts,
-			OK:                  true,
-			Message:             productSearchMessage(relevanceWeak, 0),
-			Result:              map[string]any{"items": []map[string]any{}, "constraints": structured.Constraints, "negative": structured.Negative},
-			CandidateProductIDs: candidateProductIDs,
-			DroppedProductIDs:   negativeDropped,
-			RelevanceStatus:     relevanceWeak,
-			RelevanceReason:     "候选商品全部命中用户否定约束",
+	args.Query = query
+	// 先召回，再按当前原文执行库存查证；defer 保留各返回路径的库存证据。
+	products, queryErr := r.recallProductSearch(ctx, args.Query)
+	searchStatus = "ok"
+	if queryErr != nil && len(products) == 0 {
+		searchStatus = "error"
+		return productQueryFailure("recommendation", "query_error")
+	}
+	if queryErr != nil {
+		searchStatus = "degraded"
+	}
+	if selection.UserScope != "" {
+		categoryScope = recommendationCategoryScope(categories, selection.QueryCategory).productCategoryScope
+	} else {
+		categoryScope = productCategoryScopeForQuery(categories, args.Query)
+	}
+	currentPrice := productBudgetFromText(sources.Current.Content, sources.Current.MessageID)
+	if len(targets) > 0 {
+		stockProducts, report, err := r.applyProductSearchInventory(ctx, targets, currentPrice, products)
+		if err != nil {
+			return productQueryFailure("existence", "query_error")
 		}
+		products = stockProducts
+		defer func() {
+			observation.Result["inquiry_category_only"] = len(targets) == 1 && categoryScopeMatchesInquiry(categoryScope, targets[0])
+			attachProductInventory(&observation, report, exclusions, currentPrice)
+		}()
 	}
-	rerank := r.rerankProductsForSearch(ctx, args.Query, products, structured, args.RerankModelEnabled)
-	products = rerank.Products
-	rerankPayload := map[string]any{
-		"enabled":  rerank.Enabled,
-		"provider": rerank.Provider,
-		"model":    rerank.Model,
-		"fallback": rerank.Fallback,
-		"error":    rerank.Error,
-		"scores":   traceRerankScores(rerank.Scores, 20),
+
+	candidateProductIDs := productCardIDs(products)
+	overrides, namedMatches := productSelectionOverrides(sources, products, exclusions, categories)
+	namedDropped := []string{}
+	if len(overrides) != 0 {
+		ids := productCardIDs(namedMatches)
+		for _, p := range products {
+			if !containsString(ids, p.ProductID) {
+				namedDropped = append(namedDropped, p.ProductID)
+			}
+		}
+		products = namedMatches
 	}
-	if strings.TrimSpace(run.RunID) != "" && rerank.Enabled {
-		r.trace(ctx, run, "tools.search_products.rerank", "rerank", "", "ok", 0, "", map[string]any{
-			"query":                 args.Query,
-			"provider":              rerank.Provider,
-			"model":                 rerank.Model,
-			"fallback":              rerank.Fallback,
-			"error":                 rerank.Error,
-			"candidate_product_ids": candidateProductIDs,
-			"product_ids":           productCardIDs(products),
-			"dropped_product_ids":   negativeDropped,
-			"rerank_scores":         traceRerankScores(rerank.Scores, 20),
-			"constraints":           structured.Constraints,
-			"negative":              structured.Negative,
-		})
+	// 需求继承、更正、撤销和长输入预算重试。
+	structured := normalizeProductSearchArguments(args.Constraints, negative)
+	ctx = withRerankWork(ctx, run, r.rerankExtractionValues(ctx))
+	request := productSearchRequest{run: run, args: args, userScope: selection.UserScope, sources: sources, categories: categories, exclusions: exclusions}
+	demand := r.resolveProductSearchDemand(ctx, request, products, structured, overrides, categoryScope, currentPrice, targets)
+	resolved, structured, requirements := demand.resolved, demand.structured, demand.input
+	execution := productConstraintExecution(sources, resolved, structured, exclusions)
+	unverified := unverifiedProductRequirements(sources, resolved)
+	defer func() { observation.excludedProducts = demand.dropped.excluded }()
+	effectiveIDs := []string{}
+	for _, e := range exclusions {
+		effectiveIDs = appendUnique(effectiveIDs, e.ProductIDs...)
 	}
+	diagnostics := map[string]any{"purpose": "recommendation", "requested_negative": args.Negative, "negative": structured.Negative, "negative_sources": exclusions, "constraint_status": "validated", "negative_applied": len(demand.dropped.negative) > 0, "effective_excluded_product_ids": effectiveIDs,
+		"recall_count": len(products), "evidence_scope": "bounded_recommendation_recall", "platform_absence_proven": false, "execution_status": searchStatus}
+	diagnostics["requirements"] = requirements.traceValue()
+	diagnostics["constraint_execution"] = execution
+	diagnostics["purchase_preference_overrides"] = overrides
+	diagnostics["named_selection_dropped_product_ids"] = namedDropped
+	if queryErr != nil {
+		diagnostics["query_error"] = "recall_channel_unavailable"
+	}
+	// 按品牌/商品排除、品类、价格的原顺序过滤，空结果可提前返回。
+	products, dropped, early := filterProductSearchCandidates(products, categoryScope, demand, candidateProductIDs, diagnostics, execution)
+	if early != nil {
+		return *early
+	}
+	// 重排及其备用路径之后，进行相关性判断和最终价格复核。
+	rerank := r.rerankProductsForSearch(ctx, requirements, products, structured, args.RerankModelEnabled)
+	rerankPayload := r.productSearchRerankDiagnostics(ctx, request, rerank, demand, execution, candidateProductIDs, dropped.negative)
 	relevanceStructured := structured
 	relevanceStructured.Negative = productSearchArguments{}
-	relevance := r.classifyProductSearchRelevanceWithRun(ctx, run, args.Query, products, relevanceStructured, args.LLMFilterEnabled)
+	relevance := r.classifyProductSearchRelevanceWithRun(ctx, run, args.Query, rerank.Products, relevanceStructured, args.LLMFilterEnabled)
 	relevance.CandidateProductIDs = candidateProductIDs
-	relevance.DroppedProductIDs = appendUnique(relevance.DroppedProductIDs, negativeDropped...)
-	products = relevance.AllowedProducts
-	if len(products) > limit {
-		products = products[:limit]
-		relevance.AllowedProductIDs = productCardIDs(products)
-	}
-	items := make([]map[string]any, 0, len(products))
-	productIDs := make([]string, 0, len(products))
-	for _, product := range products {
-		productIDs = append(productIDs, product.ProductID)
-		items = append(items, map[string]any{
-			"product_id":       product.ProductID,
-			"sku_id":           product.SkuID,
-			"name":             product.Name,
-			"brand":            product.Brand,
-			"price":            product.Price,
-			"image_url":        product.ImageURL,
-			"stock_status":     product.StockStatus,
-			"merchant_name":    product.MerchantName,
-			"selling_points":   product.SellingPoints,
-			"risk_notes":       product.RiskNotes,
-			"recommend_reason": truncateRunes(product.RecommendReason, 180),
-		})
-	}
-	if len(productIDs) == 0 && relevance.Status == relevanceOK {
-		relevance.Status = relevanceNoMatch
-		relevance.Reason = "检索成功但没有达到可挂品相关性要求的商品"
-	}
-	return toolObservation{
-		Tool:                toolSearchProducts,
-		OK:                  true,
-		Message:             productSearchMessage(relevance.Status, len(items)),
-		Result:              map[string]any{"items": items, "constraints": structured.Constraints, "negative": structured.Negative, "rerank": rerankPayload},
-		ProductIDs:          productIDs,
-		CandidateProductIDs: relevance.CandidateProductIDs,
-		DroppedProductIDs:   relevance.DroppedProductIDs,
-		RelevanceStatus:     relevance.Status,
-		RelevanceReason:     relevance.Reason,
-	}
+	relevance.DroppedProductIDs = appendUnique(relevance.DroppedProductIDs, namedDropped...)
+	relevance.DroppedProductIDs = appendUnique(relevance.DroppedProductIDs, appendUnique(appendUnique(append([]string{}, dropped.negative...), dropped.category...), dropped.price...)...)
+	return r.finishProductSearch(request, demand, unverified, diagnostics, rerankPayload, execution, relevance, dropped.negative, dropped.price)
 }
 
 func (r *Runtime) toolSearchKnowledge(ctx context.Context, raw json.RawMessage) toolObservation {
-	var args struct {
-		Query string `json:"query"`
-		Limit int    `json:"limit"`
-	}
-	_ = json.Unmarshal(raw, &args)
-	args.Query = strings.TrimSpace(args.Query)
-	if args.Query == "" {
-		return toolObservation{Tool: toolSearchKnowledge, Message: "query 不能为空"}
-	}
-	limit := clampLimit(args.Limit, 3, 8)
-	plan := r.retrievalPlan(ctx, args.Query)
-	plan.Rerank.TopK = limit
-	citations := r.store.SearchKnowledgeByPlan(ctx, plan)
-	if len(citations) > limit {
-		citations = citations[:limit]
-	}
-	items := make([]map[string]any, 0, len(citations))
-	chunkIDs := make([]string, 0, len(citations))
-	for _, citation := range citations {
-		chunkIDs = append(chunkIDs, citation.ChunkID)
-		items = append(items, map[string]any{
-			"chunk_id": citation.ChunkID,
-			"title":    citation.Title,
-			"snippet":  truncateRunes(citation.Snippet, 220),
-			"source":   citation.Source,
-		})
-	}
-	return toolObservation{
-		Tool:     toolSearchKnowledge,
-		OK:       true,
-		Message:  fmt.Sprintf("检索到 %d 个资料片段", len(items)),
-		Result:   map[string]any{"items": items},
-		ChunkIDs: chunkIDs,
-	}
+	return r.toolSearchKnowledgeWithBudget(ctx, raw, nil)
 }
 
-func (r *Runtime) toolGetCart(ctx context.Context, accountID string) toolObservation {
+func (r *Runtime) toolSearchKnowledgeWithBudget(ctx context.Context, raw json.RawMessage, budget *rag.EvidenceBudget) toolObservation {
+	args, argumentErr := decodeReadToolArguments(toolSearchKnowledge, raw)
+	if argumentErr != nil {
+		return argumentFailure(toolSearchKnowledge, argumentErr)
+	}
+	plan := r.retrievalPlan(ctx, args.Query)
+	plan.DocumentTitle = strings.TrimSpace(args.DocumentTitle)
+	plan.DocumentID = strings.TrimSpace(args.DocumentID)
+	plan.ProductID = strings.TrimSpace(args.ProductID)
+	plan.Rerank.TopK = args.Limit
+	retrieval, err := r.store.SearchKnowledgeByPlan(ctx, plan)
+	attempts := []map[string]any{knowledgeRetrievalAttempt("requested_query", plan, retrieval)}
+	// A lexical miss is not proof that a known source lacks the requested fact.
+	// Read a bounded set of that same validated source's chunks once; never widen
+	// a title/product scope, change ranking limits, or recover a technical error.
+	if err == nil && scopedKnowledgeReadNeeded(plan, retrieval) {
+		scoped := plan
+		scoped.Query = ""
+		retrieval, err = r.store.SearchKnowledgeByPlan(ctx, scoped)
+		attempts = append(attempts, knowledgeRetrievalAttempt("bounded_scope_read", scoped, retrieval))
+	}
+	if err != nil {
+		retrieval.ExecutionStatus = "error"
+		retrieval.EvidenceStatus = "unknown"
+	}
+	citations, report := rag.SelectEvidence(retrieval.Items, plan.EvidenceMaxChars, budget)
+	items := make([]map[string]any, 0, len(citations))
+	ids := []string{}
+	for _, item := range citations {
+		ids = append(ids, item.ChunkID)
+		items = append(items, map[string]any{
+			"chunk_id": item.ChunkID, "title": item.Title, "snippet": item.Snippet, "source": item.Source,
+			"content": item.Content, "content_origin": item.ContentOrigin, "document_id": item.DocumentID,
+			"chunk_index": item.ChunkIndex, "truncated": item.Truncated, "original_chars": item.OriginalChars,
+			"evidence_path": item.EvidencePath, "applicability": item.Applicability, "evidence_kind": item.EvidenceKind, "authority": item.Authority,
+		})
+	}
+	message := fmt.Sprintf("检索到 %d 个资料片段；证据充分性尚未判断", len(items))
+	if len(attempts) > 1 {
+		message += "；原关键词无匹配，已在相同来源范围内补读有限片段，不代表已读全文或已找到所问事实"
+	}
+	if len(items) == 0 {
+		message = "本次未取得新的可用资料证据；不等于资料不存在或全文未记载，不能据此断言未收录"
+	}
+	if retrieval.ExecutionStatus == "degraded" {
+		message = "资料检索部分降级，请仅依据可用证据，缺失信息暂无法确认"
+	}
+	if err != nil || retrieval.ExecutionStatus == "error" {
+		message = "资料检索暂时异常，暂无法确认相关信息"
+	}
+	if retrieval.DocumentScope != nil && retrieval.DocumentScope.Status != "resolved" {
+		message = "指定文档未取得可读证据；依据 document_scope 区分未找到、同名歧义（需澄清）、范围冲突或无片段，不得换其他来源作答"
+	}
+	return toolObservation{Tool: toolSearchKnowledge, OK: err == nil && retrieval.ExecutionStatus != "error", Message: message,
+		ChunkIDs: ids, Result: map[string]any{"items": items, "execution_status": retrieval.ExecutionStatus,
+			"retrieval_attempts": attempts, "coverage": retrieval.Coverage,
+			"fact_sufficiency": "unverified", "claim_boundary": "相关性/绑定/营销/评价均不证明官方参数或同条件跑分；仅陈述本次能确认的部分，缺项说明未取得足够证据，不称全文未记载或知识库完全没有",
+			"document_evidence_partial": retrieval.DocumentScope != nil && (report.Limited || len(citations) < retrieval.DocumentScope.ReadableChunks), "document_scope": retrieval.DocumentScope, "product_id": plan.ProductID, "evidence_status": retrieval.EvidenceStatus, "channels": retrieval.Channels, "evidence_budget": report,
+			"limits": map[string]int{"top_k": plan.Rerank.TopK, "keyword_top_n": plan.Recall.Keyword.TopN, "vector_top_n": plan.Recall.Vector.TopN}}}
+}
+
+func (r *Runtime) toolGetCart(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
+	if _, err := decodeReadToolArguments(toolGetCart, raw); err != nil {
+		return argumentFailure(toolGetCart, err)
+	}
 	cart := r.store.GetCart(ctx, accountID)
 	return toolObservation{
 		Tool:    toolGetCart,
@@ -574,108 +669,50 @@ func (r *Runtime) toolGetCart(ctx context.Context, accountID string) toolObserva
 }
 
 func (r *Runtime) toolAddCartItem(ctx context.Context, accountID string, raw json.RawMessage, allowedProductIDs map[string]bool) toolObservation {
-	var args struct {
-		ProductID string `json:"product_id"`
-		SkuID     string `json:"sku_id"`
-		Quantity  int    `json:"quantity"`
+	args, err := decodeWriteToolArguments(toolAddCartItem, raw)
+	if err != nil {
+		return argumentFailure(toolAddCartItem, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	args.ProductID = strings.TrimSpace(args.ProductID)
-	args.SkuID = strings.TrimSpace(args.SkuID)
-	if args.ProductID == "" {
-		return toolObservation{Tool: toolAddCartItem, Message: "product_id 不能为空；如不确定商品，请先调用 search_products"}
+	if scope, ok := ctx.Value(toolOperationContextKey{}).(toolOperationScope); ok && scope.AccountID == accountID && scope.ExpectedAddQuantity != nil && *args.Quantity != *scope.ExpectedAddQuantity {
+		return argumentFailure(toolAddCartItem, &toolArgumentError{Code: "quantity_mismatch", Field: "quantity", Reason: fmt.Sprintf("本轮用户明确要求新增 %d 件，请按该数量重新调用；这是新增件数，不是购物车最终总数", *scope.ExpectedAddQuantity)})
 	}
 	if !allowedProductIDs[args.ProductID] {
 		return toolObservation{Tool: toolAddCartItem, Message: "当前轮没有明确可加购的商品 ID；禁止根据购物车内容、列表位置或猜测的 product_id 加购，请先让用户明确要加购哪个商品"}
 	}
-	if args.Quantity <= 0 {
-		args.Quantity = 1
-	}
-	cart, ok := r.store.AddCartItem(ctx, accountID, args.ProductID, args.SkuID, args.Quantity)
-	if !ok {
-		return toolObservation{Tool: toolAddCartItem, Message: "加购失败，商品可能不存在或不可售"}
-	}
-	return toolObservation{
-		Tool:    toolAddCartItem,
-		OK:      true,
-		Message: "已加入购物车",
-		Result:  map[string]any{"cart": compactCart(cart)},
-		Cart:    &cart,
-	}
+	return r.executeCoreWrite(ctx, accountID, toolAddCartItem, args)
 }
 
 func (r *Runtime) toolUpdateCartItem(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
-	var args struct {
-		CartItemID string `json:"cart_item_id"`
-		Quantity   *int   `json:"quantity"`
-		Selected   *bool  `json:"selected"`
+	args, err := decodeWriteToolArguments(toolUpdateCartItem, raw)
+	if err != nil {
+		return argumentFailure(toolUpdateCartItem, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	args.CartItemID = strings.TrimSpace(args.CartItemID)
-	if args.CartItemID == "" {
-		return toolObservation{Tool: toolUpdateCartItem, Message: "cart_item_id 不能为空；如用户按序号描述，请先调用 get_cart"}
-	}
-	cart, ok := r.store.UpdateCartItem(ctx, accountID, args.CartItemID, args.Quantity, args.Selected)
-	if !ok {
-		return toolObservation{Tool: toolUpdateCartItem, Message: "修改购物车失败，请重新获取购物车后再试"}
-	}
-	return toolObservation{
-		Tool:    toolUpdateCartItem,
-		OK:      true,
-		Message: "购物车已更新",
-		Result:  map[string]any{"cart": compactCart(cart)},
-		Cart:    &cart,
-	}
+	return r.executeCoreWrite(ctx, accountID, toolUpdateCartItem, args)
 }
 
 func (r *Runtime) toolDeleteCartItem(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
-	var args struct {
-		CartItemID string `json:"cart_item_id"`
+	args, err := decodeWriteToolArguments(toolDeleteCartItem, raw)
+	if err != nil {
+		return argumentFailure(toolDeleteCartItem, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	args.CartItemID = strings.TrimSpace(args.CartItemID)
-	if args.CartItemID == "" {
-		return toolObservation{Tool: toolDeleteCartItem, Message: "cart_item_id 不能为空；如用户按序号描述，请先调用 get_cart"}
-	}
-	cart, ok := r.store.DeleteCartItem(ctx, accountID, args.CartItemID)
-	if !ok {
-		return toolObservation{Tool: toolDeleteCartItem, Message: "删除购物车商品失败，请重新获取购物车后再试"}
-	}
-	return toolObservation{
-		Tool:    toolDeleteCartItem,
-		OK:      true,
-		Message: "商品已从购物车删除",
-		Result:  map[string]any{"cart": compactCart(cart)},
-		Cart:    &cart,
-	}
+	return r.executeCoreWrite(ctx, accountID, toolDeleteCartItem, args)
 }
 
-func (r *Runtime) toolCheckout(ctx context.Context, accountID string) toolObservation {
-	cart := r.store.GetCart(ctx, accountID)
-	if len(cart.Items) == 0 || cart.Summary.SelectedCount == 0 {
-		return toolObservation{Tool: toolCheckout, Message: "购物车没有选中的商品，不能提交订单", Cart: &cart, Result: map[string]any{"cart": compactCart(cart)}}
+func (r *Runtime) toolCheckout(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
+	args, err := decodeWriteToolArguments(toolCheckout, raw)
+	if err != nil {
+		return argumentFailure(toolCheckout, err)
 	}
-	orders, ok := r.store.CreateOrderFromCart(ctx, accountID)
-	if !ok {
-		return toolObservation{Tool: toolCheckout, Message: "提交订单失败，请确认购物车商品仍然有效"}
-	}
-	return toolObservation{
-		Tool:    toolCheckout,
-		OK:      true,
-		Message: fmt.Sprintf("已创建 %d 个待支付订单", len(orders)),
-		Result:  map[string]any{"orders": compactOrders(orders)},
-		Orders:  orders,
-	}
+	return r.executeCoreWrite(ctx, accountID, toolCheckout, args)
 }
 
 func (r *Runtime) toolListOrders(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
-	var args struct {
-		Status string `json:"status"`
-		Limit  int    `json:"limit"`
+	args, err := decodeReadToolArguments(toolListOrders, raw)
+	if err != nil {
+		return argumentFailure(toolListOrders, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	status := strings.TrimSpace(args.Status)
-	limit := clampLimit(args.Limit, 5, 10)
+	status := args.Status
+	limit := args.Limit
 	orders := filterOrdersByStatus(r.store.ListUserOrders(ctx, accountID), status)
 	if len(orders) > limit {
 		orders = orders[:limit]
@@ -690,13 +727,9 @@ func (r *Runtime) toolListOrders(ctx context.Context, accountID string, raw json
 }
 
 func (r *Runtime) toolGetOrder(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
-	var args struct {
-		OrderID string `json:"order_id"`
-	}
-	_ = json.Unmarshal(raw, &args)
-	args.OrderID = strings.TrimSpace(args.OrderID)
-	if args.OrderID == "" {
-		return toolObservation{Tool: toolGetOrder, Message: "order_id 不能为空；如果用户没有提供订单号，请先调用 list_orders"}
+	args, err := decodeReadToolArguments(toolGetOrder, raw)
+	if err != nil {
+		return argumentFailure(toolGetOrder, err)
 	}
 	order, ok := r.store.GetOrder(ctx, accountID, args.OrderID)
 	if !ok {
@@ -712,76 +745,37 @@ func (r *Runtime) toolGetOrder(ctx context.Context, accountID string, raw json.R
 }
 
 func (r *Runtime) toolPayOrder(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
-	var args struct {
-		OrderID string `json:"order_id"`
-		Method  string `json:"method"`
+	args, err := decodeWriteToolArguments(toolPayOrder, raw)
+	if err != nil {
+		return argumentFailure(toolPayOrder, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	args.OrderID = strings.TrimSpace(args.OrderID)
-	args.Method = strings.TrimSpace(args.Method)
-	if args.OrderID == "" {
-		return toolObservation{Tool: toolPayOrder, Message: "order_id 不能为空；支付前必须明确订单"}
-	}
-	order, payment, ok := r.store.PayOrder(ctx, accountID, args.OrderID, args.Method)
-	if !ok {
-		return toolObservation{Tool: toolPayOrder, Message: "订单不可支付，可能已支付、取消或超时关闭"}
-	}
-	return toolObservation{
-		Tool:    toolPayOrder,
-		OK:      true,
-		Message: "支付成功，订单已进入待发货",
-		Result:  map[string]any{"order": compactOrder(order), "payment": compactPayment(payment)},
-		Orders:  []domain.Order{order},
-	}
+	return r.executeCoreWrite(ctx, accountID, toolPayOrder, args)
 }
 
 func (r *Runtime) toolCancelOrder(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
-	var args struct {
-		OrderID string `json:"order_id"`
-		Reason  string `json:"reason"`
+	args, err := decodeWriteToolArguments(toolCancelOrder, raw)
+	if err != nil {
+		return argumentFailure(toolCancelOrder, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	args.OrderID = strings.TrimSpace(args.OrderID)
-	if args.OrderID == "" {
-		return toolObservation{Tool: toolCancelOrder, Message: "order_id 不能为空；取消订单前必须明确订单"}
-	}
-	order, ok := r.store.CancelOrder(ctx, accountID, args.OrderID, args.Reason)
-	if !ok {
-		return toolObservation{Tool: toolCancelOrder, Message: "订单不可取消，只有待支付订单可以取消"}
-	}
-	return toolObservation{
-		Tool:    toolCancelOrder,
-		OK:      true,
-		Message: "订单已取消",
-		Result:  map[string]any{"order": compactOrder(order)},
-		Orders:  []domain.Order{order},
-	}
+	return r.executeCoreWrite(ctx, accountID, toolCancelOrder, args)
 }
 
 func (r *Runtime) toolConfirmReceipt(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
-	var args struct {
-		OrderID string `json:"order_id"`
+	args, err := decodeWriteToolArguments(toolConfirmReceipt, raw)
+	if err != nil {
+		return argumentFailure(toolConfirmReceipt, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	args.OrderID = strings.TrimSpace(args.OrderID)
-	if args.OrderID == "" {
-		return toolObservation{Tool: toolConfirmReceipt, Message: "order_id 不能为空；确认收货前必须明确订单"}
-	}
-	order, ok := r.store.ConfirmReceipt(ctx, accountID, args.OrderID)
-	if !ok {
-		return toolObservation{Tool: toolConfirmReceipt, Message: "订单不可确认收货，只有已发货订单可以确认"}
-	}
-	return toolObservation{
-		Tool:    toolConfirmReceipt,
-		OK:      true,
-		Message: "已确认收货，订单已完成",
-		Result:  map[string]any{"order": compactOrder(order)},
-		Orders:  []domain.Order{order},
-	}
+	return r.executeCoreWrite(ctx, accountID, toolConfirmReceipt, args)
 }
 
-func (r *Runtime) toolPreviewDiscount(ctx context.Context, accountID string) toolObservation {
+func (r *Runtime) toolPreviewDiscount(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
+	if _, err := decodeReadToolArguments(toolPreviewDiscount, raw); err != nil {
+		return argumentFailure(toolPreviewDiscount, err)
+	}
 	preview := r.store.PreviewCartDiscount(ctx, accountID)
+	if preview.Status == "unavailable" {
+		return toolObservation{Tool: toolPreviewDiscount, Message: "优惠暂时无法查询，请稍后重试", Result: map[string]any{"execution_status": "error"}}
+	}
 	return toolObservation{
 		Tool:    toolPreviewDiscount,
 		OK:      true,
@@ -791,11 +785,11 @@ func (r *Runtime) toolPreviewDiscount(ctx context.Context, accountID string) too
 }
 
 func (r *Runtime) toolListCoupons(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
-	var args struct {
-		Limit int `json:"limit"`
+	args, err := decodeReadToolArguments(toolListCoupons, raw)
+	if err != nil {
+		return argumentFailure(toolListCoupons, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	limit := clampLimit(args.Limit, 5, 20)
+	limit := args.Limit
 	coupons := r.store.ListCoupons(ctx, accountID)
 	if len(coupons) > limit {
 		coupons = coupons[:limit]
@@ -809,13 +803,12 @@ func (r *Runtime) toolListCoupons(ctx context.Context, accountID string, raw jso
 }
 
 func (r *Runtime) toolListUserCoupons(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
-	var args struct {
-		Status string `json:"status"`
-		Limit  int    `json:"limit"`
+	args, err := decodeReadToolArguments(toolListUserCoupons, raw)
+	if err != nil {
+		return argumentFailure(toolListUserCoupons, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	status := strings.TrimSpace(args.Status)
-	limit := clampLimit(args.Limit, 5, 20)
+	status := args.Status
+	limit := args.Limit
 	coupons := filterUserCouponsByStatus(r.store.ListUserCoupons(ctx, accountID), status)
 	if len(coupons) > limit {
 		coupons = coupons[:limit]
@@ -829,33 +822,19 @@ func (r *Runtime) toolListUserCoupons(ctx context.Context, accountID string, raw
 }
 
 func (r *Runtime) toolClaimCoupon(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
-	var args struct {
-		CouponID string `json:"coupon_id"`
+	args, err := decodeWriteToolArguments(toolClaimCoupon, raw)
+	if err != nil {
+		return argumentFailure(toolClaimCoupon, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	args.CouponID = strings.TrimSpace(args.CouponID)
-	if args.CouponID == "" {
-		return toolObservation{Tool: toolClaimCoupon, Message: "coupon_id 不能为空；领券前必须明确优惠券"}
-	}
-	coupon, ok := r.store.ClaimCoupon(ctx, accountID, args.CouponID)
-	if !ok {
-		return toolObservation{Tool: toolClaimCoupon, Message: "领券失败，可能已领取、已过期或库存不足"}
-	}
-	return toolObservation{
-		Tool:    toolClaimCoupon,
-		OK:      true,
-		Message: "优惠券领取成功",
-		Result:  map[string]any{"coupon": compactUserCoupon(coupon)},
-	}
+	return r.executeCoreWrite(ctx, accountID, toolClaimCoupon, args)
 }
 
 func (r *Runtime) toolListPromotions(ctx context.Context, raw json.RawMessage) toolObservation {
-	var args struct {
-		MerchantID string `json:"merchant_id"`
-		Limit      int    `json:"limit"`
+	args, err := decodeReadToolArguments(toolListPromotions, raw)
+	if err != nil {
+		return argumentFailure(toolListPromotions, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	limit := clampLimit(args.Limit, 5, 20)
+	limit := args.Limit
 	promotions := r.store.ListPromotions(ctx, strings.TrimSpace(args.MerchantID))
 	if len(promotions) > limit {
 		promotions = promotions[:limit]
@@ -869,16 +848,11 @@ func (r *Runtime) toolListPromotions(ctx context.Context, raw json.RawMessage) t
 }
 
 func (r *Runtime) toolListProductReviews(ctx context.Context, raw json.RawMessage) toolObservation {
-	var args struct {
-		ProductID string `json:"product_id"`
-		Limit     int    `json:"limit"`
+	args, err := decodeReadToolArguments(toolListReviews, raw)
+	if err != nil {
+		return argumentFailure(toolListReviews, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	args.ProductID = strings.TrimSpace(args.ProductID)
-	if args.ProductID == "" {
-		return toolObservation{Tool: toolListReviews, Message: "product_id 不能为空；查询评价前必须明确商品"}
-	}
-	limit := clampLimit(args.Limit, 5, 20)
+	limit := args.Limit
 	reviews := r.store.ListProductReviews(ctx, args.ProductID)
 	if len(reviews) > limit {
 		reviews = reviews[:limit]
@@ -892,33 +866,11 @@ func (r *Runtime) toolListProductReviews(ctx context.Context, raw json.RawMessag
 }
 
 func (r *Runtime) toolCreateProductReview(ctx context.Context, accountID string, raw json.RawMessage) toolObservation {
-	var args struct {
-		OrderID     string   `json:"order_id"`
-		OrderItemID string   `json:"order_item_id"`
-		Rating      int      `json:"rating"`
-		Content     string   `json:"content"`
-		Tags        []string `json:"tags"`
+	args, err := decodeWriteToolArguments(toolCreateReview, raw)
+	if err != nil {
+		return argumentFailure(toolCreateReview, err)
 	}
-	_ = json.Unmarshal(raw, &args)
-	args.OrderID = strings.TrimSpace(args.OrderID)
-	args.OrderItemID = strings.TrimSpace(args.OrderItemID)
-	if args.OrderID == "" || args.OrderItemID == "" {
-		return toolObservation{Tool: toolCreateReview, Message: "order_id 和 order_item_id 不能为空；评价前必须明确已完成订单项"}
-	}
-	review, ok := r.store.CreateProductReview(ctx, accountID, args.OrderID, args.OrderItemID, domain.ProductReviewInput{
-		Rating:  args.Rating,
-		Content: args.Content,
-		Tags:    args.Tags,
-	})
-	if !ok {
-		return toolObservation{Tool: toolCreateReview, Message: "评价失败，只有已完成订单项可评价且不可重复评价"}
-	}
-	return toolObservation{
-		Tool:    toolCreateReview,
-		OK:      true,
-		Message: "评价已发布",
-		Result:  map[string]any{"review": compactReview(review)},
-	}
+	return r.executeCoreWrite(ctx, accountID, toolCreateReview, args)
 }
 
 func parseReactAction(content string) (reactAction, error) {
@@ -942,6 +894,8 @@ func observationForModel(observation toolObservation) string {
 		"tool":                  observation.Tool,
 		"ok":                    observation.OK,
 		"message":               observation.Message,
+		"error":                 observation.Error,
+		"operation":             observation.Operation,
 		"result":                observation.Result,
 		"duration_ms":           observation.DurationMS,
 		"relevance_status":      observation.RelevanceStatus,
@@ -988,7 +942,7 @@ func compactOrders(orders []domain.Order) []map[string]any {
 }
 
 func compactOrder(order domain.Order) map[string]any {
-	return map[string]any{
+	result := map[string]any{
 		"order_id":            order.OrderID,
 		"order_no":            order.OrderNo,
 		"merchant_id":         order.MerchantID,
@@ -1006,6 +960,10 @@ func compactOrder(order domain.Order) map[string]any {
 		"item_count":          len(order.Items),
 		"items":               compactOrderItems(order.Items),
 	}
+	if len(order.DiscountLines) > 0 {
+		result["discount_lines"] = order.DiscountLines
+	}
+	return result
 }
 
 func compactOrderItems(items []domain.OrderItem) []map[string]any {
@@ -1192,22 +1150,8 @@ func filterUserCouponsByStatus(coupons []domain.UserCoupon, status string) []dom
 	return out
 }
 
-func clampLimit(value int, fallback int, max int) int {
-	if value <= 0 {
-		value = fallback
-	}
-	if value > max {
-		return max
-	}
-	return value
-}
-
 func truncateRunes(text string, limit int) string {
-	runes := []rune(strings.TrimSpace(text))
-	if len(runes) <= limit {
-		return string(runes)
-	}
-	return string(runes[:limit]) + "..."
+	return memorytext.Truncate(text, limit)
 }
 
 type productRelevanceResult struct {
@@ -1350,7 +1294,7 @@ func (r *Runtime) classifyProductSearchRelevanceByLLM(ctx context.Context, run d
 	startedAt := time.Now()
 	temperature := 0.0
 	model := r.modelForRole(ctx, modelRoleProductFilter, r.llm.SmallModel())
-	content, err := r.llm.Complete(ctx, model, messages, temperature)
+	content, err := r.completeForRole(ctx, run, modelRoleProductFilter, model, messages, temperature)
 	if strings.TrimSpace(run.RunID) != "" {
 		extra := map[string]any{"candidate_count": len(candidates)}
 		if err == nil {
@@ -1484,13 +1428,18 @@ func emptyProductSearchArguments(input productSearchArguments) bool {
 }
 
 type productRerankResult struct {
-	Products []domain.ProductCard
-	Scores   []productRerankScore
-	Enabled  bool
-	Provider string
-	Model    string
-	Fallback bool
-	Error    string
+	Products           []domain.ProductCard
+	Scores             []productRerankScore
+	Enabled            bool
+	Provider           string
+	Model              string
+	Fallback           bool
+	Error              string
+	InputBudgetStatus  string
+	ModelCallAttempted bool
+	ModelCallSucceeded bool
+	Evidence           []rerankProductEvidence
+	RequestBudget      map[string]any
 }
 
 type productRerankScore struct {
@@ -1500,8 +1449,8 @@ type productRerankScore struct {
 	Index     int
 }
 
-func (r *Runtime) rerankProductsForSearch(ctx context.Context, query string, products []domain.ProductCard, structured productSearchStructuredArguments, modelEnabledOverride *bool) productRerankResult {
-	result := productRerankResult{Products: products}
+func (r *Runtime) rerankProductsForSearch(ctx context.Context, input productRerankInput, products []domain.ProductCard, structured productSearchStructuredArguments, modelEnabledOverride *bool) productRerankResult {
+	result := productRerankResult{Products: products, InputBudgetStatus: "not_attempted"}
 	if len(products) == 0 {
 		return result
 	}
@@ -1518,10 +1467,14 @@ func (r *Runtime) rerankProductsForSearch(ctx context.Context, query string, pro
 		modelEnabled = *modelEnabledOverride
 	}
 	if modelEnabled && r.llm != nil {
-		modelResult, err := r.rerankProductsByModel(ctx, query, products, structured, values)
+		modelResult, err := r.rerankProductsByModel(ctx, input.Query, products, values)
 		if err == nil {
 			return modelResult
 		}
+		result.RequestBudget = modelResult.RequestBudget
+		result.Evidence = modelResult.Evidence
+		result.InputBudgetStatus = modelResult.InputBudgetStatus
+		result.ModelCallAttempted = modelResult.ModelCallAttempted
 		rerankErr = err.Error()
 		result.Error = rerankErr
 		if r.logger != nil {
@@ -1531,7 +1484,12 @@ func (r *Runtime) rerankProductsForSearch(ctx context.Context, query string, pro
 			return result
 		}
 	}
-	result = r.rerankProductsByRule(query, products, structured, values)
+	ruleResult := r.rerankProductsByRule(input.RecallQuery, products, structured, values)
+	ruleResult.RequestBudget = result.RequestBudget
+	ruleResult.Evidence = result.Evidence
+	ruleResult.InputBudgetStatus = result.InputBudgetStatus
+	ruleResult.ModelCallAttempted = result.ModelCallAttempted
+	result = ruleResult
 	if rerankErr != "" {
 		result.Error = rerankErr
 		result.Fallback = true
@@ -1539,7 +1497,7 @@ func (r *Runtime) rerankProductsForSearch(ctx context.Context, query string, pro
 	return result
 }
 
-func (r *Runtime) rerankProductsByModel(ctx context.Context, query string, products []domain.ProductCard, structured productSearchStructuredArguments, values map[string]string) (productRerankResult, error) {
+func (r *Runtime) rerankProductsByModel(ctx context.Context, query string, products []domain.ProductCard, values map[string]string) (productRerankResult, error) {
 	maxCandidates := intFromMap(values, "retrieval.product.rerank.max_candidates", len(products))
 	if maxCandidates <= 0 || maxCandidates > len(products) {
 		maxCandidates = len(products)
@@ -1548,19 +1506,33 @@ func (r *Runtime) rerankProductsByModel(ctx context.Context, query string, produ
 	if len(candidates) > maxCandidates {
 		candidates = candidates[:maxCandidates]
 	}
-	documents := make([]RerankDocument, 0, len(candidates))
-	for _, product := range candidates {
-		documents = append(documents, RerankDocument{ID: product.ProductID, Text: productRerankDocument(product)})
-	}
+
 	config := RerankConfig{
 		BaseURL: strings.TrimSpace(values["retrieval.product.rerank.base_url"]),
 		APIKey:  firstNonEmpty(values["retrieval.product.rerank.api_key"], values["ai.qwen.api_key"], values["ai.api_key"]),
 		Model:   firstNonEmpty(values["retrieval.product.rerank.model"], "qwen3-vl-rerank"),
 		TopN:    maxCandidates,
 	}
-	results, err := r.llm.Rerank(ctx, config, rerankQuery(query, structured), documents)
+	documents, evidence, prepErr := r.prepareRerankDocuments(ctx, config.Model, query, candidates)
+	budgetStatus, err := productRerankBudget(config.Model, query, documents)
+	result := productRerankResult{Products: products, InputBudgetStatus: budgetStatus, Evidence: evidence, RequestBudget: productRerankBudgetDiagnostics(config.Model, query, documents)}
+	if prepErr != nil {
+		return result, prepErr
+	}
 	if err != nil {
-		return productRerankResult{}, err
+		return result, err
+	}
+	if err := r.verifyRerankRequestBudget(config, query, documents, result.RequestBudget); err != nil {
+		result.InputBudgetStatus = "verified_adapter_limit_exceeded"
+		return result, err
+	}
+	result.ModelCallAttempted = true
+	results, err := r.llm.Rerank(ctx, config, query, documents)
+	if err != nil {
+		return result, err
+	}
+	if len(results) == 0 {
+		return result, errors.New("rerank returned no valid results")
 	}
 	byID := make(map[string]domain.ProductCard, len(candidates))
 	for _, product := range candidates {
@@ -1597,11 +1569,16 @@ func (r *Runtime) rerankProductsByModel(ctx context.Context, query string, produ
 	}
 	out = filterProductsByModelRerankScore(out, scores, values)
 	return productRerankResult{
-		Products: out,
-		Scores:   scores,
-		Enabled:  true,
-		Provider: "dashscope",
-		Model:    config.Model,
+		Products:           out,
+		Scores:             scores,
+		Enabled:            true,
+		Provider:           "dashscope",
+		Model:              config.Model,
+		InputBudgetStatus:  budgetStatus,
+		ModelCallAttempted: true,
+		ModelCallSucceeded: true,
+		Evidence:           evidence,
+		RequestBudget:      result.RequestBudget,
 	}, nil
 }
 
@@ -1752,9 +1729,12 @@ func productRerankDocument(product domain.ProductCard) string {
 		"product_id: " + product.ProductID,
 		"name: " + product.Name,
 		"brand: " + product.Brand,
+		"price: " + product.Price,
 		"category_id: " + product.CategoryID,
 		"merchant: " + product.MerchantName,
 		"stock_status: " + product.StockStatus,
+		"merchant_id: " + product.MerchantID,
+		"risk_notes: " + strings.Join(product.RiskNotes, "；"),
 	}
 	if len(product.Tags) > 0 {
 		parts = append(parts, "tags: "+strings.Join(product.Tags, "、"))
@@ -1763,13 +1743,13 @@ func productRerankDocument(product domain.ProductCard) string {
 		parts = append(parts, "selling_points: "+strings.Join(product.SellingPoints, "、"))
 	}
 	if strings.TrimSpace(product.RecommendReason) != "" {
-		parts = append(parts, "recommend_reason: "+truncateRunes(product.RecommendReason, 240))
+		parts = append(parts, "recommend_reason: "+product.RecommendReason)
 	}
 	return strings.Join(parts, "\n")
 }
 
 func rerankQuery(query string, structured productSearchStructuredArguments) string {
-	parts := []string{"用户需求：" + strings.TrimSpace(query)}
+	parts := []string{"召回关键词（无可信原文的兼容输入）：" + strings.TrimSpace(query)}
 	if !emptyProductSearchArguments(structured.Constraints) {
 		raw, _ := json.Marshal(structured.Constraints)
 		parts = append(parts, "正向约束："+string(raw))
@@ -1792,7 +1772,7 @@ func filterProductsByStructuredNegative(products []domain.ProductCard, negative 
 		text := strings.ToLower(productSearchText(product))
 		blocked := false
 		for _, term := range terms {
-			if strings.TrimSpace(term) != "" && strings.Contains(text, strings.ToLower(term)) {
+			if strings.TrimSpace(term) != "" && exactPreferenceTerm(text, term) {
 				blocked = true
 				break
 			}
@@ -2040,4 +2020,16 @@ func parseQuantityArgument(value any, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func knowledgeEvidenceLimited(observation toolObservation) bool {
+	report, ok := observation.Result["evidence_budget"].(rag.EvidenceReport)
+	return ok && report.Limited
+}
+
+func toolTraceStatus(observation toolObservation) string {
+	if status, ok := observation.Result["execution_status"].(string); observation.Tool == toolSearchKnowledge && ok {
+		return status
+	}
+	return traceStatus(observation.OK)
 }

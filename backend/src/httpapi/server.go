@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"mime"
@@ -17,7 +18,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/LYP-leo/xzxg-shop/backend/src/agent"
@@ -33,10 +33,11 @@ import (
 )
 
 type Server struct {
-	store   store.Store
-	configs configcenter.Center
-	runtime *agent.Runtime
-	logger  *slog.Logger
+	store               store.Store
+	configs             configcenter.Center
+	runtime             *agent.Runtime
+	logger              *slog.Logger
+	outputNotifications runOutputNotifications
 }
 
 // NewServer 只装配依赖，不做网络监听，方便测试和命令行入口复用。
@@ -70,6 +71,11 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/files", s.handleUploadFile)
 	mux.HandleFunc("GET /api/v1/files/", s.handleGetFile)
 	mux.HandleFunc("POST /api/v1/search/image", s.handleSearchImage)
+	mux.HandleFunc("GET /api/v1/merchant/products", s.handleMerchantProducts)
+	mux.HandleFunc("GET /api/v1/merchant/products/{productID}/documents", s.handleProductDocuments)
+	mux.HandleFunc("GET /api/v1/merchant/documents/{documentID}", s.handleMerchantDocument)
+	mux.HandleFunc("PATCH /api/v1/merchant/documents/{documentID}/product", s.handleBindDocument)
+	mux.HandleFunc("GET /api/v1/admin/documents/{documentID}", s.handleAdminDocument)
 	mux.HandleFunc("GET /api/v1/merchant/documents", s.handleListMerchantDocuments)
 	mux.HandleFunc("POST /api/v1/merchant/documents", s.handleCreateMerchantDocument)
 	mux.HandleFunc("POST /api/v1/merchant/unstructured-ingestions", s.handleCreateMerchantUnstructuredIngestion)
@@ -784,10 +790,14 @@ func (s *Server) handleCreateMerchantProduct(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	request.MerchantID = account.MerchantID
+	if err := request.ValidateDetails(); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_product_details", err.Error())
+		return
+	}
 	product, err := s.store.CreateProduct(r.Context(), request)
 	if err != nil {
 		s.logger.Error("create merchant product failed", "error", err, "merchant_id", account.MerchantID)
-		writeError(w, http.StatusInternalServerError, "create_product_failed", "创建商品失败")
+		writeRelationError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, product)
@@ -813,9 +823,13 @@ func (s *Server) handleUpdateMerchantProduct(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	request.MerchantID = account.MerchantID
-	product, ok := s.store.UpdateProduct(r.Context(), productID, request)
-	if !ok {
-		writeError(w, http.StatusNotFound, "product_not_found", "商品不存在或不属于当前商家")
+	if err := request.ValidateDetails(); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_product_details", err.Error())
+		return
+	}
+	product, err := s.store.UpdateMerchantProduct(r.Context(), productID, request)
+	if err != nil {
+		writeRelationError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, product)
@@ -844,7 +858,30 @@ func (s *Server) handleListMerchantDocuments(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	page, pageSize := readPagination(r)
-	items, total := s.store.ListMerchantDocumentsPage(r.Context(), account.MerchantID, page, pageSize)
+	all, err := s.store.MerchantDocuments(r.Context(), account.MerchantID, r.URL.Query().Get("product_id"))
+	if err != nil {
+		writeError(w, 500, "documents_read_failed", "读取资料失败")
+		return
+	}
+	if r.URL.Query().Get("unbound") == "true" {
+		filtered := all[:0]
+		for _, d := range all {
+			if d.ProductID == "" {
+				filtered = append(filtered, d)
+			}
+		}
+		all = filtered
+	}
+	total := len(all)
+	start := (page - 1) * pageSize
+	if start > total {
+		start = total
+	}
+	end := start + pageSize
+	if end > total {
+		end = total
+	}
+	items := all[start:end]
 	writeJSON(w, http.StatusOK, pagedPayload(items, page, pageSize, total))
 }
 
@@ -869,7 +906,7 @@ func (s *Server) handleCreateMerchantDocument(w http.ResponseWriter, r *http.Req
 	document, err := s.store.CreateMerchantDocument(r.Context(), request)
 	if err != nil {
 		s.logger.Error("create merchant document failed", "error", err, "merchant_id", account.MerchantID)
-		writeError(w, http.StatusInternalServerError, "create_document_failed", "上传资料失败")
+		writeRelationError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, document)
@@ -1289,9 +1326,12 @@ func (s *Server) handleEvalRAGRecall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		Keyword string `json:"keyword"`
-		Query   string `json:"query"`
-		TopK    int    `json:"top_k"`
+		DocumentTitle string `json:"document_title"`
+		DocumentID    string `json:"document_id"`
+		ProductID     string `json:"product_id"`
+		Keyword       string `json:"keyword"`
+		Query         string `json:"query"`
+		TopK          int    `json:"top_k"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "请求 JSON 不合法")
@@ -1301,7 +1341,7 @@ func (s *Server) handleEvalRAGRecall(w http.ResponseWriter, r *http.Request) {
 	if keyword == "" {
 		keyword = strings.TrimSpace(request.Query)
 	}
-	if keyword == "" {
+	if keyword == "" && request.DocumentTitle == "" && request.DocumentID == "" {
 		writeError(w, http.StatusBadRequest, "empty_keyword", "keyword 不能为空")
 		return
 	}
@@ -1311,13 +1351,18 @@ func (s *Server) handleEvalRAGRecall(w http.ResponseWriter, r *http.Request) {
 	}
 	plan := s.retrievalPlan(r.Context(), keyword)
 	plan.Rerank.TopK = topK
-	items := s.store.SearchKnowledgeByPlan(r.Context(), plan)
-	if len(items) > topK {
-		items = items[:topK]
+	plan.DocumentTitle = request.DocumentTitle
+	plan.DocumentID = request.DocumentID
+	plan.ProductID = strings.TrimSpace(request.ProductID)
+	retrieval, err := s.store.SearchKnowledgeByPlan(r.Context(), plan)
+	if err != nil {
+		retrieval.ExecutionStatus = "error"
+		retrieval.EvidenceStatus = "unknown"
 	}
+	items, budget := rag.SelectEvidence(retrieval.Items, plan.EvidenceMaxChars, nil)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"keyword": keyword,
-		"items":   items,
+		"document_scope": retrieval.DocumentScope, "keyword": keyword, "product_id": plan.ProductID,
+		"items": items, "execution_status": retrieval.ExecutionStatus, "evidence_status": retrieval.EvidenceStatus, "channels": retrieval.Channels, "evidence_budget": budget,
 	})
 }
 
@@ -1326,21 +1371,17 @@ func (s *Server) handleEvalProductSearch(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	var request agent.ProductSearchEvalRequest
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "请求 JSON 不合法")
 		return
 	}
-	request.Query = strings.TrimSpace(request.Query)
-	if request.Query == "" {
-		writeError(w, http.StatusBadRequest, "empty_query", "query 不能为空")
+	run := domain.AgentRun{AccountID: account.AccountID}
+	result := s.runtime.EvaluateProductSearchArguments(r.Context(), run, json.RawMessage(raw))
+	if result.Error != nil {
+		writeJSON(w, http.StatusBadRequest, result)
 		return
 	}
-	if request.Limit <= 0 || request.Limit > 20 {
-		request.Limit = 10
-	}
-	run := domain.AgentRun{AccountID: account.AccountID}
-	result := s.runtime.EvaluateProductSearch(r.Context(), run, request)
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -2282,7 +2323,7 @@ func (s *Server) handleAgentSessionAction(w http.ResponseWriter, r *http.Request
 	}
 
 	sessionID, action, ok := splitSessionAction(r.URL.Path)
-	if !ok || action != "messages:stream" {
+	if !ok || (action != "messages:stream" && action != "messages:cancel") {
 		writeError(w, http.StatusNotFound, "not_found", "接口不存在")
 		return
 	}
@@ -2306,7 +2347,13 @@ func (s *Server) handleAgentSessionAction(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	message, messageCreated, err := s.store.CreateUserMessage(r.Context(), domain.UserMessage{
+	if err := domain.ValidateClientMessageID(request.ClientMessageID); err != nil {
+		var identityError *domain.MessageIdentityError
+		errors.As(err, &identityError)
+		writeMessageIdentityError(w, identityError)
+		return
+	}
+	message, _, err := s.store.CreateUserMessage(r.Context(), domain.UserMessage{
 		SessionID:       sessionID,
 		AccountID:       account.AccountID,
 		ClientMessageID: request.ClientMessageID,
@@ -2314,21 +2361,38 @@ func (s *Server) handleAgentSessionAction(w http.ResponseWriter, r *http.Request
 		Attachments:     request.Attachments,
 	})
 	if err != nil {
+		var identityError *domain.MessageIdentityError
+		if errors.As(err, &identityError) {
+			writeMessageIdentityError(w, identityError)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "create_message_failed", "创建消息失败")
 		return
 	}
 
-	run, runCreated, err := s.store.CreateRun(r.Context(), account.AccountID, sessionID, message.MessageID)
+	run, runCreated, err := s.store.CreateTextRun(r.Context(), account.AccountID, sessionID, message.MessageID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "create_run_failed", "创建 Agent 执行失败")
 		return
 	}
-	if !messageCreated || !runCreated {
-		writeSSESnapshot(w, run, "duplicate_message", "请求已提交过，已返回已有执行记录")
+	// Cancellation by logical message also covers losing the first message_start
+	// response. A cancel request that wins creation never starts the model.
+	if action == "messages:cancel" {
+		run, err = s.store.CancelTextRun(r.Context(), account.AccountID, run.RunID)
+		if err != nil {
+			writeError(w, 503, "cancel_failed", "取消暂时失败，请重试原消息取消")
+			return
+		}
+		s.outputNotifications.publish(run.RunID)
+		writeJSON(w, 200, run)
 		return
 	}
-
-	s.streamAgentRun(w, r, run, message)
+	// Only the unique database creator starts work. Duplicate POSTs attach to
+	// the existing durable stream, including when the first response was lost.
+	if runCreated {
+		go s.executeTextRun(context.WithoutCancel(r.Context()), run, message)
+	}
+	s.subscribeRunOutput(w, r, account.AccountID, run.RunID, 0)
 }
 
 func (s *Server) handleAgentRunAction(w http.ResponseWriter, r *http.Request) {
@@ -2341,17 +2405,41 @@ func (s *Server) handleAgentRunAction(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "接口不存在")
 		return
 	}
-	run, ok := s.store.UpdateRunStatus(r.Context(), account.AccountID, runID, domain.RunStatusCanceled)
-	if !ok {
+	run, err := s.store.CancelTextRun(r.Context(), account.AccountID, runID)
+	if err != nil {
 		writeError(w, http.StatusNotFound, "run_not_found", "执行不存在")
 		return
 	}
+	s.outputNotifications.publish(run.RunID)
 	writeJSON(w, http.StatusOK, map[string]string{"run_id": run.RunID, "status": string(run.Status)})
 }
 
 func (s *Server) handleAgentRunTrace(w http.ResponseWriter, r *http.Request) {
 	account, ok := s.requireUser(w, r)
 	if !ok {
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/events") {
+		runID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/agent/runs/"), "/events")
+		after, err := strconv.ParseInt(r.URL.Query().Get("after_seq"), 10, 64)
+		if r.URL.Query().Get("after_seq") == "" {
+			after, err = 0, nil
+		}
+		if err != nil || after < 0 || runID == "" || strings.Contains(runID, "/") {
+			writeError(w, 400, "invalid_run_cursor", "after_seq 必须为非负整数")
+			return
+		}
+		s.subscribeRunOutput(w, r, account.AccountID, runID, after)
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/api/v1/agent/runs/")
+	if id != "" && !strings.Contains(id, "/") {
+		run, found := s.store.GetAgentRun(r.Context(), account.AccountID, id)
+		if !found {
+			writeError(w, 404, "run_not_found", "执行不存在")
+			return
+		}
+		writeJSON(w, 200, run)
 		return
 	}
 	runID, ok := splitRunTracePath(r.URL.Path)
@@ -2361,96 +2449,6 @@ func (s *Server) handleAgentRunTrace(w http.ResponseWriter, r *http.Request) {
 	}
 	events := s.store.ListAgentTrace(r.Context(), account.AccountID, runID)
 	writeJSON(w, http.StatusOK, map[string]any{"items": events})
-}
-
-func (s *Server) streamAgentRun(w http.ResponseWriter, r *http.Request, run domain.AgentRun, message domain.UserMessage) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "stream_unsupported", "当前环境不支持流式响应")
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	var content strings.Builder
-	var currentText strings.Builder
-	blocks := make([]domain.AgentBlock, 0)
-	followups := make([]string, 0)
-	segments := make([]domain.AgentSegment, 0)
-	var emitMu sync.Mutex
-	flushText := func() {
-		text := strings.TrimSpace(currentText.String())
-		if text == "" {
-			currentText.Reset()
-			return
-		}
-		segments = append(segments, domain.AgentSegment{Type: "text", Text: text})
-		currentText.Reset()
-	}
-
-	emit := func(event domain.SSEEvent) error {
-		emitMu.Lock()
-		defer emitMu.Unlock()
-		switch event.Type {
-		case "text_delta":
-			content.WriteString(event.Delta)
-			currentText.WriteString(event.Delta)
-		case "content_delta":
-			if event.Part != nil && event.Part.Type != "text" {
-				flushText()
-				block := *event.Part
-				blocks = append(blocks, block)
-				segments = append(segments, domain.AgentSegment{Type: "block", Block: &block})
-			}
-		case "block_delta":
-			flushText()
-			if event.Block != nil {
-				blocks = append(blocks, *event.Block)
-				block := *event.Block
-				segments = append(segments, domain.AgentSegment{Type: "block", Block: &block})
-			}
-		case "followups":
-			followups = append([]string{}, event.Questions...)
-		case "thinking_delta":
-			if event.Step != nil {
-				step := *event.Step
-				segments = upsertThinkingSegment(segments, step)
-			}
-		}
-		payload, err := json.Marshal(event)
-		if err != nil {
-			return err
-		}
-		if _, err := w.Write([]byte("event: " + event.Type + "\n")); err != nil {
-			return err
-		}
-		if _, err := w.Write([]byte("data: " + string(payload) + "\n\n")); err != nil {
-			return err
-		}
-		flusher.Flush()
-		return nil
-	}
-
-	if err := s.runtime.Stream(r.Context(), run, message, emit); err != nil {
-		s.logger.Error("stream agent run failed", "run_id", run.RunID, "error", err)
-		s.store.UpdateRunStatus(r.Context(), run.AccountID, run.RunID, domain.RunStatusFailed)
-		return
-	}
-	flushText()
-	blocksJSON, _ := json.Marshal(blocks)
-	followupsJSON, _ := json.Marshal(followups)
-	segmentsJSON, _ := json.Marshal(segments)
-	finalAnswer := strings.TrimSpace(content.String())
-	s.store.UpdateRunResult(r.Context(), run.AccountID, run.RunID, finalAnswer, string(blocksJSON), string(followupsJSON), string(segmentsJSON))
-	if !skipSessionSummaryAfterRun(blocks) {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			s.runtime.UpdateSessionSummaryAfterRun(ctx, run, message, finalAnswer)
-		}()
-	}
 }
 
 func upsertThinkingSegment(segments []domain.AgentSegment, step domain.ThoughtStep) []domain.AgentSegment {
@@ -2480,31 +2478,6 @@ func skipSessionSummaryAfterRun(blocks []domain.AgentBlock) bool {
 		}
 	}
 	return false
-}
-
-func writeSSESnapshot(w http.ResponseWriter, run domain.AgentRun, code string, message string) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "stream_unsupported", "当前环境不支持流式响应")
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	events := []domain.SSEEvent{
-		{Type: "message_start", RunID: run.RunID, SessionID: run.SessionID, TraceID: run.TraceID},
-		{Type: "error", RunID: run.RunID, Code: code, Message: message},
-		{Type: "message_end", RunID: run.RunID},
-	}
-	for _, event := range events {
-		payload, err := json.Marshal(event)
-		if err != nil {
-			return
-		}
-		_, _ = w.Write([]byte("event: " + event.Type + "\n"))
-		_, _ = w.Write([]byte("data: " + string(payload) + "\n\n"))
-		flusher.Flush()
-	}
 }
 
 func (s *Server) withCORS(next http.Handler) http.Handler {
@@ -2942,4 +2915,12 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 func writeError(w http.ResponseWriter, status int, code string, message string) {
 	requestID := w.Header().Get("X-Request-ID")
 	writeJSON(w, status, map[string]string{"code": code, "message": message, "request_id": requestID})
+}
+
+func writeMessageIdentityError(w http.ResponseWriter, e *domain.MessageIdentityError) {
+	status := http.StatusBadRequest
+	if e.Code == "client_message_conflict" {
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, map[string]any{"code": e.Code, "message": e.Reason, "error": map[string]string{"code": e.Code, "field": "client_message_id", "reason": e.Reason}})
 }

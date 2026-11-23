@@ -83,7 +83,7 @@ func traceSummaryPayload(stage string, eventType string, model string, status st
 	if model != "" {
 		summary["model"] = model
 	}
-	for _, key := range []string{"route", "intent", "protocol", "ok", "message", "relevance_status", "relevance_reason", "reason", "code"} {
+	for _, key := range []string{"route", "intent", "protocol", "ok", "message", "relevance_status", "relevance_reason", "reason", "code", "execution_status", "evidence_status"} {
 		if value, ok := metadata[key]; ok {
 			summary[key] = value
 		}
@@ -141,7 +141,7 @@ func traceOutputPayload(eventType string, metadata map[string]any) map[string]an
 		}
 		return output
 	}
-	for _, key := range []string{"result", "observation", "observation_json", "blocks", "blocks_json", "filtered_output", "raw_output"} {
+	for _, key := range []string{"result", "error", "operation", "observation", "observation_json", "blocks", "blocks_json", "filtered_output", "raw_output"} {
 		if value, ok := metadata[key]; ok {
 			output[key] = normalizeTraceJSONValue(value)
 		}

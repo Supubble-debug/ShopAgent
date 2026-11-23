@@ -79,6 +79,9 @@ func main() {
 				return
 			}
 			logger.Info("vector index ready", "milvus", vectorConfig.MilvusAddress)
+			if !envBool("BOOTSTRAP_IMAGE_VECTOR_INDEX", true) {
+				return
+			}
 			imageBootstrapCtx, imageCancel := context.WithTimeout(ctx, 20*time.Minute)
 			defer imageCancel()
 			logger.Info("image vector index bootstrap started", "milvus", vectorConfig.MilvusAddress, "collection", vectorConfig.ImageCollection)
@@ -91,6 +94,7 @@ func main() {
 	}
 	runtime := agent.NewRuntime(mysqlStore, configCenter, logger, runtimeConfig)
 	server := httpapi.NewServer(mysqlStore, configCenter, runtime, logger)
+	go server.MaintainTextRuns(ctx)
 
 	// 所有 HTTP 中间件都在 Server.Routes 中组装，入口只负责生命周期。
 	httpServer := &http.Server{

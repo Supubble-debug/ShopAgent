@@ -27,10 +27,14 @@ type Runtime struct {
 	logger     *slog.Logger
 	llm        *LLMClient
 	baseConfig RuntimeConfig
+	imageTools *imageToolDependencies
 
 	// 动态配置有短缓存，避免每个 token 流式回调都访问 Nacos。
-	configMu   sync.Mutex
-	configNext time.Time
+	extractionMu    sync.Mutex
+	extractionCache map[string]*rerankCacheEntry
+	extractionSlots chan struct{}
+	configMu        sync.Mutex
+	configNext      time.Time
 }
 
 func NewRuntime(store store.Store, configs configcenter.Center, logger *slog.Logger, config RuntimeConfig) *Runtime {
@@ -53,7 +57,69 @@ func (r *Runtime) retrievalPlan(ctx context.Context, query string) rag.Retrieval
 
 // Stream 是 Agent 单轮对话主链路。
 // 输出协议为 SSE：正文用 text_delta，商品/订单/购物车等结构化信息用 block_delta。
-func (r *Runtime) Stream(ctx context.Context, run domain.AgentRun, message domain.UserMessage, emit func(domain.SSEEvent) error) error {
+func (r *Runtime) Stream(ctx context.Context, run domain.AgentRun, message domain.UserMessage, emit func(domain.SSEEvent) error) (streamErr error) {
+	g := generationFor(ctx)
+	ctx = context.WithValue(ctx, generationKey{}, g)
+	send := emit
+	var capture strings.Builder
+	var mu sync.Mutex
+	closed := false
+	answerText := ""
+	emit = func(e domain.SSEEvent) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if closed {
+			return context.Canceled
+		}
+		if e.Type == "text_delta" {
+			capture.WriteString(e.Delta)
+		}
+		err := send(e)
+		if err != nil {
+			g.DeliveryStatus = "write_error"
+			return &DeliveryError{Err: err}
+		}
+		return nil
+	}
+	defer func() {
+		mu.Lock()
+		closed = true
+		if answerText == "" {
+			answerText = capture.String()
+		}
+		mu.Unlock()
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		canceled := r.store.IsRunCanceled(cleanup, run.RunID)
+		g.Canceled = canceled
+		if ctx.Err() != nil {
+			g.DeliveryStatus = "client_disconnected"
+		}
+		if streamErr != nil {
+			if g.GenerationStatus != "not_attempted" && g.GenerationStatus != "success" && g.GenerationStatus != "fallback" && g.GenerationStatus != "partial" {
+				if answerText != "" {
+					g.GenerationStatus = "partial"
+					g.HadPartialOutput = true
+				} else if g.GenerationStatus != "not_attempted" {
+					g.GenerationStatus = "error"
+				}
+			}
+			if len(g.Issues) == 0 || g.Issues[len(g.Issues)-1].Code != generationCode(streamErr) {
+				generationIssue(g, "runtime", generationCode(streamErr))
+			}
+		}
+		status := domain.RunStatusCompleted
+		if streamErr != nil || g.GenerationStatus == "partial" || g.GenerationStatus == "error" {
+			status = domain.RunStatusFailed
+		}
+		if canceled {
+			status = domain.RunStatusCanceled
+			g.TerminationReason = "user_canceled"
+		}
+		if err := send(domain.SSEEvent{Type: "message_end", RunID: run.RunID, Text: answerText, Generation: g, RunStatus: status}); streamErr == nil {
+			streamErr = err
+		}
+	}()
 	r.refreshDynamicConfig(ctx)
 	r.logger.Info("agent run started", "run_id", run.RunID, "session_id", run.SessionID, "message_id", message.MessageID)
 	r.trace(ctx, run, "run", "start", "", "ok", 0, "", map[string]any{
@@ -80,12 +146,10 @@ func (r *Runtime) Stream(ctx context.Context, run domain.AgentRun, message domai
 		if err := emit(domain.SSEEvent{Type: "block_delta", RunID: run.RunID, Block: &block}); err != nil {
 			return err
 		}
-		if _, ok := r.store.UpdateRunStatus(ctx, run.AccountID, run.RunID, domain.RunStatusCompleted); !ok {
-			r.logger.Warn("agent run status update skipped", "run_id", run.RunID)
-		}
+
 		r.trace(ctx, run, "risk", "blocked", "", "blocked", 0, "", map[string]any{"code": result.Code, "matched": result.Matched})
 		r.trace(ctx, run, "run", "completed", "", "blocked", 0, "", nil)
-		return emit(domain.SSEEvent{Type: "message_end", RunID: run.RunID})
+		return nil
 	}
 	if account, ok := r.store.GetAccount(ctx, run.AccountID); ok {
 		if result := risk.CheckAccount(account, configValues); result.Blocked {
@@ -96,15 +160,13 @@ func (r *Runtime) Stream(ctx context.Context, run domain.AgentRun, message domai
 			if err := emit(domain.SSEEvent{Type: "block_delta", RunID: run.RunID, Block: &block}); err != nil {
 				return err
 			}
-			if _, ok := r.store.UpdateRunStatus(ctx, run.AccountID, run.RunID, domain.RunStatusCompleted); !ok {
-				r.logger.Warn("agent run status update skipped", "run_id", run.RunID)
-			}
+
 			r.trace(ctx, run, "risk", "blocked_account", "", "blocked", 0, "", map[string]any{
 				"code":           result.Code,
 				"account_status": result.Matched,
 			})
 			r.trace(ctx, run, "run", "completed", "", "blocked", 0, "", nil)
-			return emit(domain.SSEEvent{Type: "message_end", RunID: run.RunID})
+			return nil
 		}
 	}
 
@@ -119,17 +181,68 @@ func (r *Runtime) Stream(ctx context.Context, run domain.AgentRun, message domai
 			"attachment_count": len(message.Attachments),
 		})
 	}
-	memory := r.buildConversationMemory(ctx, run, normalizedQuery)
+	memory := r.loadConversationMemory(ctx, run)
+	sourceCtx := withProductUserSources(ctx, run, message, memory.Records)
+	var continuation preferenceContinuation
+	budgetEdit, budgetObject := budgetEditObject(message.Content)
+	preferenceEditAmbiguous := false
+	if len(message.Attachments) == 0 {
+		if budgetEdit && len(memory.Records) > 0 {
+			if sources, err := r.productUserSources(sourceCtx, run); err == nil {
+				categories := r.productCategoryTree(ctx)
+				tasks := recentPreferenceTasks(sources.History, categories)
+				if at, _ := focusBudgetTask(tasks, sources.History, budgetObject, categories); at >= 0 {
+					continuation = tasks[at]
+				}
+			}
+		} else if edits := standaloneProductPreferenceEdit(message, run.RunID); len(edits) > 0 {
+			if sources, err := r.productUserSources(sourceCtx, run); err == nil {
+				var choices []string
+				continuation, choices = productPreferenceContinuation(sources, r.productCategoryTree(ctx))
+				preferenceEditAmbiguous = len(choices) > 0
+				r.trace(ctx, run, "product.preference", "user_edit", "", "ok", 0, "", map[string]any{
+					"events": edits, "task_anchor_message_id": continuation.anchor.MessageID, "recall_query": continuation.object, "ambiguous": len(choices) > 0,
+				})
+				if continuation.object == "" && len(choices) == 0 {
+					answerText = productPreferenceEditReply(edits)
+					g.GenerationStatus, g.ProtocolComplete, g.TerminationReason = "success", true, "product_preference_updated"
+					return r.emitPreferenceAnswer(ctx, run, answerText, emit)
+				}
+			}
+		}
+	}
+	if continuation.object != "" {
+		memory.Records = continuation.history
+	}
+	memory = r.selectConversationMemory(ctx, run, normalizedQuery, memory)
+	if (budgetEdit || preferenceEditAmbiguous) && len(message.Attachments) == 0 && len(memory.Records) > 0 && continuation.object == "" {
+		// An unfocused shopping edit needs the original options in context.
+		memory.HasRelevantMemory = true
+		for _, record := range memory.Records {
+			memory.UsedRecordIDs = appendUnique(memory.UsedRecordIDs, memoryRecordID(record))
+		}
+	}
+	ctx = withProductUserSources(ctx, run, message, memory.Records)
+	if continuation.object != "" {
+		ctx = context.WithValue(ctx, preferenceContinuationKey{}, continuation)
+		memory.HasRelevantMemory = true
+		memory.UsedRecordIDs = appendUnique(memory.UsedRecordIDs, continuation.anchor.RunID)
+	}
 	effectiveQuery := r.formatQueryWithMemory(normalizedQuery, memory)
 	if memory.HasRelevantMemory {
 		r.trace(ctx, run, "memory", "applied", "", "ok", 0, "", map[string]any{
 			"used_record_ids":        memory.UsedRecordIDs,
+			"used_memory_ids":        memory.UsedMemoryIDs,
 			"referenced_product_ids": memory.ReferencedProductIDs,
 			"memory_summary":         memory.MemorySummary,
 		})
 	}
 	// planner 先做一级 route，再在 guide 路由内做 P1-P6 细分。
 	plan := r.plan(ctx, run, effectiveQuery)
+	if continuation.object != "" && (plan.Route != "guide" || isToolIntent(plan.Intent) || !r.toolAllowedForPlan(ctx, plan, toolSearchProducts)) {
+		plan = runPlan{Route: "guide", Intent: "category_shop_complex", Level: "P4", SecondaryLevel: "P4C"}
+		plan.AnswerModel = r.answerModelForPlan(ctx, plan)
+	}
 	r.logger.Info("agent plan selected", "run_id", run.RunID, "route", plan.Route, "intent", plan.ReferenceIntent(), "answer_model", plan.AnswerModel)
 	r.trace(ctx, run, "planner", "selected", plan.AnswerModel, "ok", 0, "", map[string]any{
 		"route":           plan.Route,
@@ -145,13 +258,19 @@ func (r *Runtime) Stream(ctx context.Context, run domain.AgentRun, message domai
 		r.emitNeedSummaryStep(needSummaryCtx, run, effectiveQuery, plan, emit)
 	}()
 
-	result, handled, err := r.runNonGuideAction(ctx, run, plan, effectiveQuery, emit)
+	var result reactRunResult
+	var handled bool
+	var err error
+	if continuation.object == "" {
+		result, handled, err = r.runNonGuideAction(ctx, run, plan, effectiveQuery, emit)
+	}
 	if err != nil {
 		return err
 	}
 	if !handled {
 		result, err = r.runReactAgent(ctx, run, plan, effectiveQuery, message.Attachments, emit)
 	}
+	answerText = result.LastText
 	if err != nil {
 		return err
 	}
@@ -172,9 +291,6 @@ func (r *Runtime) Stream(ctx context.Context, run domain.AgentRun, message domai
 		}
 	}
 
-	if _, ok := r.store.UpdateRunStatus(ctx, run.AccountID, run.RunID, domain.RunStatusCompleted); !ok {
-		r.logger.Warn("agent run status update skipped", "run_id", run.RunID)
-	}
 	if err := r.emitThinkingStep(ctx, run.RunID, domain.ThoughtStep{
 		ID:      "answer",
 		Title:   "总结答案",
@@ -193,13 +309,13 @@ func (r *Runtime) Stream(ctx context.Context, run domain.AgentRun, message domai
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
-	r.trace(ctx, run, "run", "completed", "", "ok", 0, "", nil)
-	return emit(domain.SSEEvent{Type: "message_end", RunID: run.RunID})
+
+	return nil
 }
 
 func (r *Runtime) emitStatus(ctx context.Context, runID string, stage string, text string, emit func(domain.SSEEvent) error) error {
 	if r.store.IsRunCanceled(ctx, runID) {
-		return emit(domain.SSEEvent{Type: "error", RunID: runID, Code: "canceled", Message: "已停止生成"})
+		return context.Canceled
 	}
 	if err := emit(domain.SSEEvent{Type: "status", RunID: runID, Stage: stage, Text: text}); err != nil {
 		return err
@@ -218,7 +334,7 @@ func (r *Runtime) emitThinkingStep(ctx context.Context, runID string, step domai
 		return nil
 	}
 	if r.store != nil && r.store.IsRunCanceled(ctx, runID) {
-		return emit(domain.SSEEvent{Type: "error", RunID: runID, Code: "canceled", Message: "已停止生成"})
+		return context.Canceled
 	}
 	return emit(domain.SSEEvent{Type: "thinking_delta", RunID: runID, Step: &step})
 }
@@ -271,7 +387,7 @@ func (r *Runtime) generateNeedSummary(ctx context.Context, run domain.AgentRun, 
 		{Role: "user", Content: fmt.Sprintf("用户问题：%s\n路由：%s\n意图：%s\n层级：%s\n二级层级：%s\n模型分类理由：%s", query, plan.Route, plan.ReferenceIntent(), plan.Level, plan.SecondaryLevel, plan.Reasoning)},
 	}
 	model := r.modelForRole(ctx, modelRoleNeedSummary, r.llm.SmallModel())
-	content, err := r.llm.Complete(ctx, model, messages, temperature)
+	content, err := r.completeForRole(ctx, run, modelRoleNeedSummary, model, messages, temperature)
 	if err != nil {
 		if r.logger != nil {
 			r.logger.Warn("need summary fallback", "run_id", run.RunID, "error", err)
@@ -371,7 +487,7 @@ func (r *Runtime) classifyIntent(ctx context.Context, run domain.AgentRun, query
 		},
 	}
 	routeModel := r.modelForRole(ctx, modelRolePlannerRoute, r.llm.SmallModel())
-	routeContent, err := r.llm.Complete(ctx, routeModel, messages, temperature)
+	routeContent, err := r.completeForRole(ctx, run, modelRolePlannerRoute, routeModel, messages, temperature)
 	if err != nil {
 		r.logger.Warn("agent route fallback", "error", err)
 		if recordTrace {
@@ -418,7 +534,7 @@ func (r *Runtime) classifyGuideIntent(ctx context.Context, run domain.AgentRun, 
 		},
 	}
 	guideIntentModel := r.modelForRole(ctx, modelRolePlannerGuideIntent, r.llm.SmallModel())
-	content, err := r.llm.Complete(ctx, guideIntentModel, messages, temperature)
+	content, err := r.completeForRole(ctx, run, modelRolePlannerGuideIntent, guideIntentModel, messages, temperature)
 	if err != nil {
 		r.logger.Warn("agent guide intent fallback", "error", err)
 		if recordTrace {
@@ -457,7 +573,7 @@ func (r *Runtime) classifyNonGuideIntent(ctx context.Context, run domain.AgentRu
 		},
 	}
 	nonGuideModel := r.modelForRole(ctx, modelRolePlannerNonGuide, r.llm.SmallModel())
-	content, err := r.llm.Complete(ctx, nonGuideModel, messages, temperature)
+	content, err := r.completeForRole(ctx, run, modelRolePlannerNonGuide, nonGuideModel, messages, temperature)
 	if err != nil {
 		r.logger.Warn("agent non guide intent fallback", "error", err)
 		if recordTrace {
@@ -592,7 +708,7 @@ func (r *Runtime) emitText(run domain.AgentRun, text string, emit func(domain.SS
 func (r *Runtime) emitFallbackAnswer(ctx context.Context, run domain.AgentRun, text string, emit func(domain.SSEEvent) error) error {
 	for _, delta := range splitText(text, 28) {
 		if r.store.IsRunCanceled(ctx, run.RunID) {
-			return emit(domain.SSEEvent{Type: "error", RunID: run.RunID, Code: "canceled", Message: "已停止生成"})
+			return context.Canceled
 		}
 		if err := emit(domain.SSEEvent{Type: "text_delta", RunID: run.RunID, Delta: delta}); err != nil {
 			return err
@@ -616,7 +732,7 @@ func (r *Runtime) followups(ctx context.Context, run domain.AgentRun, query stri
 		{Role: "user", Content: fmt.Sprintf("用户问题：%s\n候选商品：\n%s", query, formatProducts(products, 3))},
 	}
 	followupsModel := r.modelForRole(ctx, modelRoleFollowups, r.llm.SmallModel())
-	content, err := r.llm.Complete(ctx, followupsModel, messages, temperature)
+	content, err := r.completeForRole(ctx, run, modelRoleFollowups, followupsModel, messages, temperature)
 	if err != nil {
 		r.logger.Warn("agent followups fallback", "error", err)
 		r.traceLLM(ctx, run, "followups", followupsModel, startedAt, err, llmPromptMetadata(messages, temperature, nil))
@@ -655,29 +771,35 @@ func (r *Runtime) refreshDynamicConfig(ctx context.Context) {
 	models := r.baseConfig.Models
 	if value := strings.TrimSpace(values["ai.base_url"]); value != "" {
 		models.BaseURL = value
+		models.EndpointSource = "ai.base_url"
 	}
 	if value := strings.TrimSpace(values["ai.api_key"]); value != "" {
 		models.APIKey = value
 	}
 	if value := strings.TrimSpace(values["ai.small_model"]); value != "" {
 		models.SmallModel = value
+		models.SmallModelSource = "ai.small_model"
 	}
 	if value := strings.TrimSpace(values["ai.large_model"]); value != "" {
 		models.LargeModel = value
+		models.LargeModelSource = "ai.large_model"
 	}
 	if provider := activeModelProvider(values); provider != "" {
 		prefix := "ai." + provider + "."
 		if value := strings.TrimSpace(values[prefix+"base_url"]); value != "" {
 			models.BaseURL = value
+			models.EndpointSource = prefix + "base_url"
 		}
 		if value := strings.TrimSpace(values[prefix+"api_key"]); value != "" {
 			models.APIKey = value
 		}
 		if value := strings.TrimSpace(values[prefix+"small_model"]); value != "" {
 			models.SmallModel = value
+			models.SmallModelSource = prefix + "small_model"
 		}
 		if value := strings.TrimSpace(values[prefix+"large_model"]); value != "" {
 			models.LargeModel = value
+			models.LargeModelSource = prefix + "large_model"
 		}
 	}
 	if value := strings.TrimSpace(values["ai.enable_thinking"]); value != "" {
@@ -804,7 +926,7 @@ func isGreeting(query string) bool {
 }
 
 func looksCartAdd(query string) bool {
-	return containsAny(query, []string{"加到购物车", "加入购物车", "加购物车", "放进购物车", "加购"})
+	return containsAny(query, []string{"加到购物车", "加入购物车", "加购物车", "放进购物车", "加购"}) || cartPrefixAddPattern.MatchString(query)
 }
 
 func looksCheckout(query string) bool {
@@ -958,6 +1080,11 @@ func extractJSONArray(content string) string {
 }
 
 func (r *Runtime) trace(ctx context.Context, run domain.AgentRun, stage string, eventType string, model string, status string, durationMS int64, errText string, metadata map[string]any) {
+	if ctx.Err() != nil && (status == "failed" || status == "error") {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+	}
 	metadata = traceMetadata(stage, eventType, model, status, durationMS, metadata)
 	if err := r.store.RecordAgentTrace(ctx, domain.AgentTraceInput{
 		RunID:        run.RunID,
