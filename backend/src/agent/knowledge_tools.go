@@ -96,12 +96,18 @@ func newReadConvergence() *readConvergence {
 	return &readConvergence{seen: map[string]toolObservation{}, fingerprints: map[string]map[string]bool{}, stalls: map[string]int{}}
 }
 func lookupKey(call reactAction) (exact, target string) {
-	if call.Tool != toolSearchKnowledge && call.Tool != toolSearchProducts {
+	if call.Tool != toolSearchKnowledge && call.Tool != toolSearchProducts && call.Tool != toolCheckProductStock {
 		return "", ""
 	}
 	args, err := decodeReadToolArguments(call.Tool, call.Arguments)
 	if err != nil {
 		return "", ""
+	}
+	if call.Tool == toolCheckProductStock {
+		sort.Strings(args.StockTargets)
+		raw, _ := json.Marshal(args)
+		key := call.Tool + ":" + string(raw)
+		return key, key
 	}
 	raw, _ := json.Marshal(args)
 	exact = call.Tool + ":" + string(raw)

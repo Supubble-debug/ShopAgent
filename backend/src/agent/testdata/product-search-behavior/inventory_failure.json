@@ -1,9 +1,5 @@
 {
   "calls": [
-    {
-      "limit": 80,
-      "query": "货"
-    },
     "inventory"
   ],
   "outcomes": [
@@ -14,16 +10,23 @@
       "blocks": [],
       "cards": null,
       "observation": {
-        "message": "商品查询失败，当前无法确认；不能把故障解释为没有商品",
         "ok": false,
         "result": {
-          "evidence_scope": "unavailable",
+          "evidence_scope": "catalog_inventory_unavailable",
           "execution_status": "error",
+          "negative_applied": false,
           "platform_absence_proven": false,
+          "presence": {
+            "checked_at": "0001-01-01T00:00:00Z",
+            "evidence_scope": "catalog_inventory_unavailable",
+            "execution_status": "error",
+            "platform_absence_proven": false,
+            "targets": null
+          },
           "purpose": "existence",
           "result_kind": "query_error"
         },
-        "tool": "search_products"
+        "tool": "check_product_stock"
       }
     }
   ]

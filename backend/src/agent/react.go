@@ -108,22 +108,6 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 	finalReason := ""
 	defer func() { applyFinalQuality(&result) }()
 
-	if observation, checked := r.currentProductInquiry(ctx, run, plan, query); checked {
-		result.Observations = append(result.Observations, observation)
-		result.ProductIDs = observation.ProductIDs
-		for _, card := range observation.recommendations {
-			result.FinalBlocks = append(result.FinalBlocks, domain.AgentBlock{Type: "product_card", Product: &card})
-		}
-		text, displayIDs := inquiryAnswer(observation)
-		r.trace(ctx, run, "tools", toolSearchProducts, "", toolTraceStatus(observation), observation.DurationMS, "", map[string]any{"trigger": "current_user_inventory_inquiry", "source": "server_original_user_message", "observation": observation, "product_ids": observation.ProductIDs, "candidate_product_ids": observation.CandidateProductIDs, "dropped_product_ids": observation.DroppedProductIDs, "inquiry_display_ids": displayIDs})
-		result.LastText = text
-		g.GenerationStatus, g.ProtocolComplete, g.TerminationReason = "success", true, "product_inquiry_complete"
-		// This verified answer has already been rendered. The recommendation
-		// prose guard must not replace the separately displayed stock evidence.
-		protectRecommendations = false
-		return result, r.emitPreferenceAnswer(ctx, run, result.LastText, emit)
-	}
-
 	// ReAct 决策循环。
 	// 这里的每一轮 trace 记为 react.step.N，模型输出有两种合法形态：
 	// - tool_call / skill_call：继续调用工具或 skill，拿到 observation 后进入下一轮；
@@ -273,7 +257,7 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 			continue
 		}
 
-		if documentTitle != "" && action.Tool == toolSearchProducts {
+		if documentTitle != "" && (action.Tool == toolSearchProducts || action.Tool == toolCheckProductStock) {
 			r.trace(ctx, run, "source_guard", "blocked_product_lookup", "", "ok", 0, "", map[string]any{"document_title": documentTitle})
 			messages = append(messages, ChatMessage{Role: "assistant", Content: stepOutput.RawOutput}, ChatMessage{Role: "user", Content: "本轮指定文档查证不能用商品接口补齐。请调用 search_knowledge 并携带 document_title；未取得目标依据时如实说明。"})
 			continue
@@ -693,7 +677,11 @@ func (r *Runtime) reactSystemPromptForPlan(ctx context.Context, plan runPlan) st
 		"final_output_rules":  r.finalOutputRulesPrompt(ctx, plan),
 		"intent_output_rules": outputRules,
 	}
-	return renderPromptTemplate(template, replacements) + "\n\n" + productEvidenceRules + "\n\n" + knowledgeFinalRules
+	prompt := renderPromptTemplate(template, replacements) + "\n\n" + productEvidenceRules + "\n\n" + knowledgeFinalRules
+	if r.toolAllowedForPlan(ctx, plan, toolCheckProductStock) {
+		prompt += "\n\n用户询问具体商品、型号或品牌有货、在售或质疑找不到时，用 check_product_stock 逐一核实，并依据本轮证据回答。带场景、属性或推荐诉求的开放问题用 search_products。有限候选或词项核对无匹配都不能证明全库无货；查询失败如实说明。库存证据不授权挂品或加购。"
+	}
+	return prompt
 }
 
 func reactUserPrompt(query string, plan runPlan) string {
@@ -779,6 +767,8 @@ func splitIntentPrompt(raw string) (string, string) {
 
 func statusTextForTool(tool string) string {
 	switch tool {
+	case toolCheckProductStock:
+		return "正在核对商品库存"
 	case toolSearchProducts:
 		return "正在检索商品"
 	case toolSearchImage:

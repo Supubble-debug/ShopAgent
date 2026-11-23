@@ -76,7 +76,17 @@ func TestProductPreferenceContinuationRuntimeMySQL(t *testing.T) {
 			return nil, err
 		}
 		if in.Stream {
-			if strings.HasPrefix(in.Messages[len(in.Messages)-1].Content, "Observation:") {
+			last := in.Messages[len(in.Messages)-1].Content
+			if strings.HasPrefix(last, observationPrefix) && strings.Contains(last, `"tool":"check_product_stock"`) {
+				if !strings.Contains(last, `"availability":"in_stock"`) || !strings.Contains(last, "p_choice_iphone") {
+					t.Error("stock observation did not contain the requested in-stock iPhone", last)
+				}
+				return readModelResponse("<final>iPhone 12 有货；推荐仍按“不要苹果”排除。</final>"), nil
+			}
+			if recallQuery == "" && strings.Contains(last, "iPhone 12 有货吗？") {
+				return readModelResponse(`{"type":"tool_call","tool":"check_product_stock","arguments":{"targets":["iPhone 12"]}}`), nil
+			}
+			if strings.HasPrefix(last, "Observation:") {
 				return readModelResponse("<final>已按当前要求查找。<item>" + strings.Join(finalIDs, "</item><item>") + "</item></final>"), nil
 			}
 			if recallQuery == "" {

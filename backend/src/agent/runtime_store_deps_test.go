@@ -32,9 +32,10 @@ func TestRuntimeStoreDepsPreserveLegacyCatalogReads(t *testing.T) {
 			if err != nil || len(cards) != 1 || cards[0].ProductID != "shoe" {
 				t.Fatalf("legacy recall returned %v, %v", cards, err)
 			}
-			report, err := r.productSearchInventory(ctx, []string{"跑步鞋"}, nil, []string{"shoe"})
-			if err != nil || report.ExecutionStatus != "ok" || len(calls) != 2 || calls[1] != "inventory" {
-				t.Fatalf("legacy inventory fallback returned %+v, %v, calls %v", report, err, calls)
+			stock := r.toolCheckProductStock(ctx, mustStockArguments([]string{"跑步鞋"}))
+			report := mustPresence(t, stock)
+			if report.ExecutionStatus != "ok" || len(calls) != 2 || calls[1] != "inventory" {
+				t.Fatalf("legacy inventory fallback returned %+v, calls %v", report, calls)
 			}
 			_, evidence, err := r.prepareRerankDocuments(ctx, "qwen3-vl-rerank", "跑步鞋", cards, nil)
 			if err != nil || len(evidence) != 1 || evidence[0].DetailStatus != "capability_unavailable_card_only" {
@@ -42,9 +43,9 @@ func TestRuntimeStoreDepsPreserveLegacyCatalogReads(t *testing.T) {
 			}
 
 			r.replaceStoreForTest(base)
-			report, err = r.productSearchInventory(ctx, []string{"跑步鞋"}, nil, []string{"shoe"})
-			if err != nil || report.ExecutionStatus != "unavailable" || report.EvidenceScope != "recommendation_recall_only" {
-				t.Fatalf("store without inventory support returned %+v, %v", report, err)
+			stock = r.toolCheckProductStock(ctx, mustStockArguments([]string{"跑步鞋"}))
+			if stock.OK || stock.Result["execution_status"] != "unavailable" || stock.Result["result_kind"] != "inventory_unavailable" {
+				t.Fatalf("store without inventory support returned %+v", stock)
 			}
 		})
 	}

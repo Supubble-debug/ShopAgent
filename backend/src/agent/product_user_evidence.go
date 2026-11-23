@@ -148,7 +148,7 @@ func exclusionEvents(sources domain.ProductUserSources, runID string) []userExcl
 		for _, raw := range clauses {
 			clause := strings.TrimSpace(raw)
 			mode := preferenceModality(clause)
-			if clause == "" || mode != "" && mode != "soft_preference" || len(productInquiryTargets(clause)) > 0 {
+			if clause == "" || mode != "" && mode != "soft_preference" {
 				continue
 			}
 			action, value := "", ""
@@ -286,7 +286,7 @@ func structuredUserExclusions(active []userExclusion, labels []string) productSe
 // alone do not switch tasks or revoke preferences.
 func productPreferenceTaskSources(sources domain.ProductUserSources, categories []domain.Category) domain.ProductUserSources {
 	recipient, separate, replaceTask, _ := purchaseTaskOpening(sources.Current.Content)
-	if (separate || replaceTask) && len(productInquiryTargets(sources.Current.Content)) == 0 {
+	if separate || replaceTask {
 		sources.History = nil
 		return sources
 	}
@@ -313,19 +313,16 @@ func productPreferenceTaskSources(sources domain.ProductUserSources, categories 
 	}
 	// A disjoint catalog category in a new explicit selection starts another
 	// task. Unknown model names and ordinary stock questions are not boundaries.
-	scopeOf := func(text string) productCategoryScope {
-		if len(productInquiryTargets(text)) != 0 {
-			return productCategoryScope{}
-		}
-		return productCategoryScopeForQuery(categories, selectionObject(text))
-	}
-	current := scopeOf(sources.Current.Content)
+	current := productCategoryScopeForQuery(categories, selectionObject(sources.Current.Content))
 	if current.Status != "known_catalog_category_checked" {
 		return sources
 	}
 	firstInTask := -1
 	for i := len(sources.History) - 1; i >= 0; i-- {
-		prior := scopeOf(sources.History[i].UserQuery)
+		if hasStockEvidence(sources.History[i]) {
+			continue
+		}
+		prior := productCategoryScopeForQuery(categories, selectionObject(sources.History[i].UserQuery))
 		if prior.Status != "known_catalog_category_checked" {
 			continue
 		}
@@ -347,76 +344,8 @@ func productPreferenceTaskSources(sources domain.ProductUserSources, categories 
 	return sources
 }
 
-var inquiryAfter = regexp.MustCompile(`(还有没有|有没有|是否有|是否在售)\s*(.+)$`)
-var inquiryBefore = regexp.MustCompile(`^(.+?)(?:都|也)?(没有吗|没有么|有货吗|还在售吗|在售吗|还有吗|没有了?吗|有没有)[?？。！!]*$`)
-var inquiryChallenge = regexp.MustCompile(`^(?:也|都)?没有\s*(.+?)[?？。！!]*$`)
-var inquiryCorrection = regexp.MustCompile(`^(.+?)不是(?:也)?有\s*(.*?)的?吗[?？。！!]*$`)
-var inquiryPricePrefix = regexp.MustCompile(`^(?:预算\s*)?[¥￥]?\s*` + priceNumber + `\s*(?:元|块钱?)?\s*(?:以内|以下|之内|封顶)\s*的?\s*`)
-var inquiryPriceSuffix = regexp.MustCompile(`\s*(?:预算\s*)?[¥￥]?\s*` + priceNumber + `\s*(?:元|块钱?)?\s*(?:以内|以下|之内|封顶)\s*$`)
-var inquiryDescription = regexp.MustCompile(`(?:^(?:给|带|支持|能|可以|用于|用来).+|一点|一些|便宜|耐用|省电|便携|简单|清晰|舒服|轻|重|高|低|强|快|大|小|长|短|色)的`)
 var modelVariant = regexp.MustCompile(`(?i)^(?:pro|air|max|mini|plus|ultra)$`)
 
-func openProductInquirySubject(subject string) bool {
-	// These qualifiers ask the guide to choose among products. A price range
-	// alone can still qualify a concrete stock inquiry.
-	return containsAny(subject, []string{
-		"推荐", "适合", "好用", "性价比", "送人", "送长辈", "送爸妈", "送礼",
-		"续航", "轻薄", "降噪", "拍照", "办公", "游戏", "通勤", "类似",
-	}) || inquiryDescription.MatchString(subject)
-}
-
-func productInquiryTargets(text string) []string {
-	text = strings.TrimSpace(text)
-	if containsAny(text, []string{"加购", "购物车", "下单", "支付", "优惠券", "订单"}) || explicitDocumentTitle(text) != "" {
-		return nil
-	}
-	subject := ""
-	explicitStock := false
-	if m := inquiryAfter.FindStringSubmatch(text); len(m) > 0 {
-		subject, explicitStock = m[2], m[1] == "是否在售"
-	} else if m := inquiryBefore.FindStringSubmatch(text); len(m) > 0 {
-		subject = m[1]
-		explicitStock = m[2] == "有货吗" || m[2] == "在售吗" || m[2] == "还在售吗"
-	} else if m := inquiryChallenge.FindStringSubmatch(text); len(m) > 0 {
-		subject = m[1]
-	} else if m := inquiryCorrection.FindStringSubmatch(text); len(m) > 0 && (m[2] == "" || productBudgetFromText(m[2], "") != nil) {
-		subject = m[1]
-	}
-	subject = strings.TrimSpace(strings.TrimRight(subject, "?？。!！"))
-	subject = strings.TrimSuffix(subject, "吗")
-	subject = strings.TrimSuffix(subject, "呢")
-	subject = strings.TrimSpace(subject)
-	if productBudgetFromText(text, "") != nil {
-		subject = strings.TrimSpace(inquiryPriceSuffix.ReplaceAllString(inquiryPricePrefix.ReplaceAllString(subject, ""), ""))
-	}
-	if subject == "" || strings.ContainsAny(subject, "，,；;\n") || len([]rune(subject)) > 256 {
-		return nil
-	}
-	if !explicitStock && openProductInquirySubject(subject) {
-		return nil
-	}
-	parts := splitPreferenceObjects(subject)
-	if len(parts) > 4 {
-		return nil
-	}
-	targets := []string{}
-	family := ""
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if family != "" && modelVariant.MatchString(part) {
-			part = family + " " + part
-		}
-		if len([]rune(part)) > 128 || part == "" || len(strings.Fields(part)) > 8 {
-			return nil
-		}
-		targets = append(targets, part)
-		words := strings.Fields(part)
-		if len(targets) == 1 && len(words) > 1 {
-			family = strings.Join(words[:len(words)-1], " ")
-		}
-	}
-	return uniqueNonEmpty(targets)
-}
 func sortedExclusionValues(events []userExclusion) []string {
 	values := []string{}
 	for _, e := range events {

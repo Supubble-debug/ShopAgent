@@ -33,7 +33,7 @@ func (s *searchBehaviorStore) LookupProductPresence(context.Context, []string) (
 	if s.inventoryFailure {
 		return domain.ProductPresenceReport{}, errors.New("fixed inventory failure")
 	}
-	return domain.ProductPresenceReport{ExecutionStatus: "ok"}, nil
+	return domain.ProductPresenceReport{ExecutionStatus: "ok", EvidenceScope: "test_catalog"}, nil
 }
 
 // Record mode is explicit so behavior changes can be reviewed in the snapshots.
@@ -115,7 +115,12 @@ func TestProductSearchBehaviorBaseline(t *testing.T) {
 				count = 2
 			}
 			for i := 0; i < count; i++ {
-				obs := rerankSearch(r, ctx, run, `{"query":"手机","llm_filter_enabled":false}`)
+				var obs toolObservation
+				if tc.mode == "inventory_failure" {
+					obs = r.toolCheckProductStock(ctx, mustStockArguments([]string{"华为手机"}))
+				} else {
+					obs = rerankSearch(r, ctx, run, `{"query":"手机","llm_filter_enabled":false}`)
+				}
 				answer := reactRunResult{LastText: "固定模拟模型正文", Observations: []toolObservation{obs}, ProductIDs: obs.ProductIDs, FinalBlocks: blocksFromReact(reactAction{Type: "final"}, obs.ProductIDs, obs.ChunkIDs)}
 				var answerEvents []domain.SSEEvent
 				if err := r.guardPreferenceAnswer(ctx, run, &answer, func(e domain.SSEEvent) error { answerEvents = append(answerEvents, e); return nil }); err != nil {

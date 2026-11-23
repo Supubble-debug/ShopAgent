@@ -141,6 +141,15 @@ func (o *toolArgumentObject) stringField(name string, required bool, fallback st
 }
 
 func (o *toolArgumentObject) intField(name string, required bool, minValue, maxValue int64) *int {
+	value := o.int64Field(name, required, minValue, maxValue)
+	if value == nil {
+		return nil
+	}
+	result := int(*value)
+	return &result
+}
+
+func (o *toolArgumentObject) int64Field(name string, required bool, minValue, maxValue int64) *int64 {
 	raw, exists := o.field(name, required)
 	if !exists {
 		return nil
@@ -162,8 +171,7 @@ func (o *toolArgumentObject) intField(name string, required bool, minValue, maxV
 		o.fail("invalid_value", name, fmt.Sprintf("整数范围必须为 %d..%d", minValue, maxValue))
 		return nil
 	}
-	result := int(value)
-	return &result
+	return &value
 }
 
 func (o *toolArgumentObject) boolField(name string) *bool {

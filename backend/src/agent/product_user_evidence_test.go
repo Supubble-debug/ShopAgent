@@ -4,31 +4,26 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
-	"reflect"
 	"strings"
 	"testing"
 )
 
-func TestProductInquiryFiniteGrammarAndNegativeSources(t *testing.T) {
+func TestProductInquiryWordingDoesNotCreateExclusions(t *testing.T) {
 	for _, tc := range []struct {
 		text     string
-		targets  []string
 		negative []string
 	}{
-		{"也没有macbook pro", []string{"macbook pro"}, nil},
-		{"MacBook Pro没有吗", []string{"MacBook Pro"}, nil},
-		{"macbook pro和air都没有吗", []string{"macbook pro", "macbook air"}, nil},
-		{"不要苹果，推荐电脑", nil, []string{"苹果"}},
-		{"我不买苹果，但想知道有没有 MacBook", []string{"MacBook"}, []string{"苹果"}},
-		{"你说“不要苹果”，是吗？", nil, nil},
-		{"如果不要苹果会怎样", nil, nil},
-		{"不要下单，查库存", nil, nil},
-		{"取消对苹果的排除", nil, nil},
+		{"也没有macbook pro", nil},
+		{"MacBook Pro没有吗", nil},
+		{"macbook pro和air都没有吗", nil},
+		{"不要苹果，推荐电脑", []string{"苹果"}},
+		{"我不买苹果，但想知道有没有 MacBook", []string{"苹果"}},
+		{"你说“不要苹果”，是吗？", nil},
+		{"如果不要苹果会怎样", nil},
+		{"不要下单，查库存", nil},
+		{"取消对苹果的排除", nil},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
-			if got := productInquiryTargets(tc.text); !reflect.DeepEqual(got, tc.targets) {
-				t.Fatal(got, tc.targets)
-			}
 			scope := domain.ProductUserSources{Current: domain.UserMessage{Content: tc.text, MessageID: "m"}}
 			got := sortedExclusionValues(effectiveExclusions(exclusionEvents(scope, "r"), nil))
 			if strings.Join(got, ",") != strings.Join(tc.negative, ",") {

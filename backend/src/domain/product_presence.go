@@ -46,5 +46,6 @@ type ConversationToolEvidence struct {
 	DroppedIDs               []string `json:"dropped_ids"`
 	Historical               bool     `json:"historical"`
 	ValidForCurrentInventory bool     `json:"valid_for_current_inventory"`
+	StockInquiry             bool     `json:"-"`
 	InquiryDisplayIDs        []string `json:"-"`
 }

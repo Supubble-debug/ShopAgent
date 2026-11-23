@@ -21,26 +21,27 @@ import (
 )
 
 const (
-	toolSearchProducts  = "search_products"
-	toolSearchImage     = "search_image_products"
-	toolSearchKnowledge = "search_knowledge"
-	toolGetCart         = "get_cart"
-	toolAddCartItem     = "add_cart_item"
-	toolUpdateCartItem  = "update_cart_item"
-	toolDeleteCartItem  = "delete_cart_item"
-	toolCheckout        = "checkout"
-	toolListOrders      = "list_orders"
-	toolGetOrder        = "get_order"
-	toolPayOrder        = "pay_order"
-	toolCancelOrder     = "cancel_order"
-	toolConfirmReceipt  = "confirm_receipt"
-	toolPreviewDiscount = "preview_discount"
-	toolListCoupons     = "list_coupons"
-	toolListUserCoupons = "list_user_coupons"
-	toolClaimCoupon     = "claim_coupon"
-	toolListPromotions  = "list_promotions"
-	toolListReviews     = "list_product_reviews"
-	toolCreateReview    = "create_product_review"
+	toolSearchProducts    = "search_products"
+	toolCheckProductStock = "check_product_stock"
+	toolSearchImage       = "search_image_products"
+	toolSearchKnowledge   = "search_knowledge"
+	toolGetCart           = "get_cart"
+	toolAddCartItem       = "add_cart_item"
+	toolUpdateCartItem    = "update_cart_item"
+	toolDeleteCartItem    = "delete_cart_item"
+	toolCheckout          = "checkout"
+	toolListOrders        = "list_orders"
+	toolGetOrder          = "get_order"
+	toolPayOrder          = "pay_order"
+	toolCancelOrder       = "cancel_order"
+	toolConfirmReceipt    = "confirm_receipt"
+	toolPreviewDiscount   = "preview_discount"
+	toolListCoupons       = "list_coupons"
+	toolListUserCoupons   = "list_user_coupons"
+	toolClaimCoupon       = "claim_coupon"
+	toolListPromotions    = "list_promotions"
+	toolListReviews       = "list_product_reviews"
+	toolCreateReview      = "create_product_review"
 )
 
 const (
@@ -253,6 +254,8 @@ func (r *Runtime) executeTool(ctx context.Context, run domain.AgentRun, call rea
 		observation = r.toolPlanCartUpdates(ctx, run.AccountID, call.Arguments)
 	case toolSearchProducts:
 		observation = r.toolSearchProductsWithContext(ctx, run, call.Arguments, execCtx)
+	case toolCheckProductStock:
+		observation = r.toolCheckProductStock(ctx, call.Arguments)
 	case toolSearchImage:
 		observation = r.toolSearchImageProducts(ctx, run, call.Arguments, execCtx.Attachments)
 	case toolSearchKnowledge:

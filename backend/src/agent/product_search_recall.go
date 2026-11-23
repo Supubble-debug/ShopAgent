@@ -2,15 +2,12 @@ package agent
 
 import (
 	"context"
-	"slices"
-
 	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
 )
 
 func (r *Runtime) recallProductSearchCandidates(ctx context.Context, s *productSearchState, execCtx toolExecutionContext) *toolObservation {
 	s.categories = r.productCategoryTree(ctx)
 	s.sources, s.exclusions, s.negative = r.productNegative(ctx, s.run, s.categories)
-	s.inquiryTargets = productInquiryTargets(s.sources.Current.Content)
 	query, selection, selectionErr := s.selectQuery(continuationFromContext(ctx), execCtx)
 	s.selection = selection
 	if selectionErr != nil {
@@ -22,8 +19,14 @@ func (r *Runtime) recallProductSearchCandidates(ctx context.Context, s *productS
 	s.searchStatus = "ok"
 	if queryErr != nil && len(products) == 0 {
 		s.searchStatus = "error"
-		failure := productQueryFailure("recommendation", "query_error")
-		return &failure
+		return &toolObservation{
+			Tool:    toolSearchProducts,
+			Message: "商品查询失败，当前无法确认；不能把故障解释为没有商品",
+			Result: map[string]any{
+				"purpose": "recommendation", "execution_status": "error", "result_kind": "query_error",
+				"evidence_scope": "unavailable", "platform_absence_proven": false,
+			},
+		}
 	}
 	if queryErr != nil {
 		s.searchStatus = "degraded"
@@ -34,15 +37,6 @@ func (r *Runtime) recallProductSearchCandidates(ctx context.Context, s *productS
 		s.categoryScope = productCategoryScopeForQuery(s.categories, query)
 	}
 	s.currentPrice = productBudgetFromText(s.sources.Current.Content, s.sources.Current.MessageID)
-	if len(s.inquiryTargets) > 0 {
-		stockProducts, report, err := r.applyProductSearchInventory(ctx, s.inquiryTargets, s.currentPrice, products)
-		if err != nil {
-			failure := productQueryFailure("existence", "query_error")
-			return &failure
-		}
-		products = stockProducts
-		s.inventory = &report
-	}
 	s.candidates = products
 	s.candidateIDs = productCardIDs(products)
 	return nil
@@ -60,29 +54,4 @@ func (r *Runtime) recallProductSearch(ctx context.Context, query string) ([]doma
 		return reader.SearchProductsChecked(ctx, query, initialVectorLimit)
 	}
 	return deps.catalog.SearchProductsLimit(ctx, query, initialVectorLimit), nil
-}
-
-// applyProductSearchInventory reconciles recalled candidates with current stock.
-func (r *Runtime) applyProductSearchInventory(ctx context.Context, targets []string, currentPrice *productPriceConstraint, products []domain.ProductCard) ([]domain.ProductCard, domain.ProductPresenceReport, error) {
-	report, err := r.productSearchInventory(ctx, targets, currentPrice, productCardIDs(products))
-	if err != nil {
-		return products, report, err
-	}
-	if report.ExecutionStatus == "ok" {
-		available := append([]string(nil), report.AvailableRecallIDs...)
-		for _, target := range report.Targets {
-			for _, item := range target.Items {
-				if item.Availability == "in_stock" {
-					available = append(available, item.ProductID)
-				}
-			}
-		}
-		products = slices.DeleteFunc(slices.Clone(products), func(p domain.ProductCard) bool {
-			eligible, _ := filterProductsByPrice([]domain.ProductCard{p}, currentPrice)
-			return len(eligible) > 0 && !containsString(available, p.ProductID)
-		})
-		// The current inquiry already names the object. Old shopping
-		// budgets and task ambiguity cannot prevent an inventory check.
-	}
-	return products, report, nil
 }

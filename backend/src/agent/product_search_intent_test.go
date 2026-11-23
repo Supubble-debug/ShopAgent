@@ -34,10 +34,11 @@ func TestUnifiedProductSearchPriceAndRerank(t *testing.T) {
 				history = append(history, domain.ConversationRecord{MessageID: "old", UserQuery: "推荐运动鞋，预算800元以内"})
 			}
 			ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: text}, history)
-			obs := r.executeTool(ctx, run, reactAction{Tool: toolSearchProducts, Arguments: json.RawMessage(`{"query":"运动鞋","llm_filter_enabled":false}`)}, toolExecutionContext{
+			args, _ := json.Marshal(map[string]any{"query": query, "llm_filter_enabled": false})
+			obs := r.executeTool(ctx, run, reactAction{Tool: toolSearchProducts, Arguments: args}, toolExecutionContext{
 				ManagedRecommendation: strings.HasPrefix(text, "推荐"),
 			})
-			if !obs.OK || s.searchQuery != query || s.calls[toolSearchProducts] != 1 || len(*requests) != 1 || strings.Join(obs.ProductIDs, ",") != "within" {
+			if !obs.OK || obs.Result["presence"] != nil || s.searchQuery != query || s.calls[toolSearchProducts] != 1 || len(*requests) != 1 || strings.Join(obs.ProductIDs, ",") != "within" {
 				t.Fatal(s.searchQuery, s.calls, observationForModel(obs))
 			}
 			input := (*requests)[0].Input
@@ -104,7 +105,7 @@ func TestUnifiedProductPurchaseIntentReplay(t *testing.T) {
 		{"same message", "我不要苹果，但有没有 MacBook", `{"query":"macbook","llm_filter_enabled":false}`, nil, false, false},
 		{"still excluded after asking stock", "推荐几台笔记本", `{"query":"笔记本","limit":1,"llm_filter_enabled":false}`, []domain.ConversationRecord{noApple, {MessageID: "stock", UserQuery: "macbook有没有"}}, false, false},
 		{"excluded again", "推荐几台笔记本", `{"query":"笔记本","limit":1,"llm_filter_enabled":false}`, []domain.ConversationRecord{noApple, allowApple, selected, noAgain}, false, false},
-		{"unique inquiry object subsequently approved", "把这款也纳入比较", `{"query":"MacBook","llm_filter_enabled":false}`, []domain.ConversationRecord{noApple, {RunID: "stock-run", MessageID: "stock", UserQuery: "macbook有没有", ToolEvidence: []domain.ConversationToolEvidence{{Speaker: "tool", Tool: toolSearchProducts, Status: "ok", RunID: "stock-run", InquiryDisplayIDs: []string{"mac"}}}}}, true, false},
+		{"unique inquiry object subsequently approved", "把这款也纳入比较", `{"query":"MacBook","llm_filter_enabled":false}`, []domain.ConversationRecord{noApple, {RunID: "stock-run", MessageID: "stock", UserQuery: "macbook有没有", ToolEvidence: []domain.ConversationToolEvidence{{Speaker: "tool", Tool: toolCheckProductStock, Status: "ok", RunID: "stock-run", InquiryDisplayIDs: []string{"mac"}}}}}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			*requests = nil
@@ -120,12 +121,19 @@ func TestUnifiedProductPurchaseIntentReplay(t *testing.T) {
 			if strings.Contains(docs, "product_id: mac") != tc.wantMac || strings.Contains(docs, "product_id: apple-other") != tc.wantOtherApple {
 				t.Fatal(docs, observationForModel(obs))
 			}
-			if len(productInquiryTargets(tc.text)) > 0 {
-				text, ids := inquiryAnswer(obs)
-				if !strings.Contains(text, "MacBook Pro 14") || !strings.Contains(text, "有货") || !strings.Contains(text, "排除") || strings.Join(ids, ",") != "mac" || len(obs.ProductIDs) != 0 {
-					t.Fatal(text, ids, observationForModel(obs))
+			if obs.Result["purpose"] != "recommendation" || obs.Result["presence"] != nil {
+				t.Fatal("recommendation search inferred an inventory query", observationForModel(obs))
+			}
+			if tc.name == "inquiry" || tc.name == "same message" {
+				stock := r.toolCheckProductStock(ctx, mustStockArguments([]string{"MacBook Pro 14"}))
+				report := mustPresence(t, stock)
+				if len(report.Targets) != 1 || len(report.Targets[0].Items) != 1 ||
+					report.Targets[0].Items[0].ProductID != "mac" || report.Targets[0].Items[0].Availability != "in_stock" ||
+					containsString(obs.ProductIDs, "mac") || !containsString(obs.DroppedProductIDs, "mac") || !containsString(obs.DroppedProductIDs, "apple-other") {
+					t.Fatal(observationForModel(stock), observationForModel(obs))
 				}
 			}
+
 			if strings.Contains(tc.name, "excluded") && !containsString(obs.ProductIDs, "other") {
 				t.Fatal("first eligible candidate was lost", observationForModel(obs))
 			}

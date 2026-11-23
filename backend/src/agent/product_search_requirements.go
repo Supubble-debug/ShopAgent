@@ -20,12 +20,6 @@ func (r *Runtime) resolveProductSearchDemand(ctx context.Context, s *productSear
 	requirementsQuery := firstNonEmpty(s.selection.UserScope, args.Query)
 	var resolved productRequirementResolution
 	switch {
-	case len(s.inquiryTargets) > 0:
-		resolved = productRequirementResolution{Status: "current_only", Budget: s.currentPrice, PriceStatus: productPriceStatus(sources.Current.Content, s.currentPrice)}
-		if resolved.PriceStatus == "unverified" || multipleProductBudgets(sources.Current.Content) {
-			resolved.Budget = nil
-			resolved.PriceStatus = "unverified"
-		}
 	case currentProductPriceMiss(sources.Current.Content, requirementsQuery, s.eligible, s.currentPrice):
 		resolved = productRequirementResolution{Status: "current_price_no_match_history_not_evaluated", Budget: s.currentPrice, PriceStatus: "strict"}
 	default:

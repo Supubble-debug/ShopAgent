@@ -28,7 +28,7 @@ func preferenceTaskObject(text string, cards []domain.ProductCard, categories []
 	if object == "" && strings.HasPrefix(opening, "要") && productBudgetMention(opening) {
 		object = selectionObject("推荐" + strings.TrimPrefix(opening, "要"))
 	}
-	if object == "" || len(productInquiryTargets(text)) > 0 {
+	if object == "" {
 		return ""
 	}
 	names := []string{}
@@ -141,7 +141,7 @@ func recentPreferenceTasks(history []domain.ConversationRecord, categories []dom
 	tasks := []preferenceContinuation{}
 	preface := []domain.ConversationRecord{}
 	for i, h := range history {
-		if h.MessageID == "" || h.PreferenceEditPending || len(productInquiryTargets(h.UserQuery)) > 0 {
+		if h.MessageID == "" || h.PreferenceEditPending || hasStockEvidence(h) {
 			continue
 		}
 		recipient, separate, replaceTask, opening := purchaseTaskOpening(h.UserQuery)

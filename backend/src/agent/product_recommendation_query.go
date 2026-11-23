@@ -29,6 +29,11 @@ func managesRecommendationSearch(plan runPlan) bool {
 	}
 }
 
+// Legacy recommendation keywords can contain a price. Strip it only after
+// verifying that the numeric expression is monetary.
+var recommendationPricePrefix = regexp.MustCompile(`^(?:预算\s*)?[¥￥]?\s*` + priceNumber + `\s*(?:元|块钱?)?\s*(?:以内|以下|之内|封顶)\s*的?\s*`)
+var recommendationPriceSuffix = regexp.MustCompile(`\s*(?:预算\s*)?[¥￥]?\s*` + priceNumber + `\s*(?:元|块钱?)?\s*(?:以内|以下|之内|封顶)\s*$`)
+
 var simpleRecommendation = regexp.MustCompile(`^(?:(?:请|帮我|给我)\s*)?(?:推荐|找(?:一下)?)\s*(.+)$`)
 
 func simpleBudgetRecommendationTarget(text string) string {
@@ -37,7 +42,7 @@ func simpleBudgetRecommendationTarget(text string) string {
 	if len(m) == 0 || strings.ContainsAny(m[1], "，,；;\n?？") || productBudgetFromText(text, "") == nil {
 		return ""
 	}
-	target := inquiryPricePrefix.ReplaceAllString(m[1], "")
+	target := recommendationPricePrefix.ReplaceAllString(m[1], "")
 	if target == m[1] {
 		return ""
 	}
@@ -87,9 +92,6 @@ func recommendationUserScope(message domain.UserMessage, runID string) string {
 
 func (s *productSearchState) selectQuery(task preferenceContinuation, execCtx toolExecutionContext) (string, recommendationQueryDecision, *toolArgumentError) {
 	current, submitted := s.sources.Current, s.args.Query
-	if len(s.inquiryTargets) > 0 {
-		return strings.Join(s.inquiryTargets, " "), recommendationQueryDecision{}, nil
-	}
 	if !execCtx.ManagedRecommendation {
 		return firstNonEmpty(simpleBudgetRecommendationTarget(current.Content), submitted), recommendationQueryDecision{}, nil
 	}
@@ -128,7 +130,7 @@ func (s *productSearchState) selectQuery(task preferenceContinuation, execCtx to
 // numbers are search text, never a source of a price constraint.
 func stripRecommendationQueryPrice(query string) string {
 	query = strings.TrimSpace(query)
-	for _, pattern := range []*regexp.Regexp{inquiryPricePrefix, inquiryPriceSuffix} {
+	for _, pattern := range []*regexp.Regexp{recommendationPricePrefix, recommendationPriceSuffix} {
 		span := pattern.FindStringIndex(query)
 		if span == nil {
 			continue

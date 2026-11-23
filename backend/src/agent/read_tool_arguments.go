@@ -9,10 +9,11 @@ import (
 )
 
 var readToolFields = map[string][]string{
-	toolSearchProducts:  {"query", "limit", "constraints", "negative", "rerank_model_enabled", "llm_filter_enabled"},
-	toolSearchImage:     {"file_id", "object_key", "image_url", "limit"},
-	toolSearchKnowledge: {"query", "document_title", "document_id", "product_id", "limit"},
-	toolGetCart:         {}, toolListOrders: {"status", "limit"}, toolGetOrder: {"order_id"}, toolPreviewDiscount: {},
+	toolSearchProducts:    {"query", "limit", "constraints", "negative", "rerank_model_enabled", "llm_filter_enabled"},
+	toolCheckProductStock: {"targets", "min_price_cents", "max_price_cents"},
+	toolSearchImage:       {"file_id", "object_key", "image_url", "limit"},
+	toolSearchKnowledge:   {"query", "document_title", "document_id", "product_id", "limit"},
+	toolGetCart:           {}, toolListOrders: {"status", "limit"}, toolGetOrder: {"order_id"}, toolPreviewDiscount: {},
 	toolListCoupons: {"limit"}, toolListUserCoupons: {"status", "limit"}, toolListPromotions: {"merchant_id", "limit"}, toolListReviews: {"product_id", "limit"},
 }
 
@@ -27,6 +28,8 @@ type readToolArguments struct {
 	// user sources on every attempt; omitting it cannot cancel a confirmed rule.
 	Constraints, Negative                productSearchArguments
 	RerankModelEnabled, LLMFilterEnabled *bool
+	StockTargets                         []string
+	MinPriceCents, MaxPriceCents         *int64
 }
 
 func decodeReadToolArguments(tool string, raw json.RawMessage) (readToolArguments, *toolArgumentError) {
@@ -55,6 +58,24 @@ func decodeReadArguments(tool string, raw json.RawMessage, checkCross bool) (rea
 		args.Negative = o.productConstraints("negative")
 		args.RerankModelEnabled = o.boolField("rerank_model_enabled")
 		args.LLMFilterEnabled = o.boolField("llm_filter_enabled")
+	case toolCheckProductStock:
+		if _, exists := o.field("targets", true); exists {
+			args.StockTargets = o.stringListField("targets", 4, 128)
+			if len(args.StockTargets) == 0 {
+				o.fail("invalid_value", "targets", "至少提供一个具体商品、品牌或型号")
+			}
+			for i, target := range args.StockTargets {
+				if len(strings.Fields(target)) > 8 {
+					o.fail("invalid_value", fmt.Sprintf("targets[%d]", i), "每个对象最多 8 个词")
+				}
+			}
+		}
+		const maxCatalogPriceCents = 9_999_999_999
+		args.MinPriceCents = o.int64Field("min_price_cents", false, 0, maxCatalogPriceCents)
+		args.MaxPriceCents = o.int64Field("max_price_cents", false, 0, maxCatalogPriceCents)
+		if args.MinPriceCents != nil && args.MaxPriceCents != nil && *args.MinPriceCents > *args.MaxPriceCents {
+			o.fail("invalid_value", "max_price_cents", "价格上限不能低于下限")
+		}
 	case toolSearchImage:
 		args.FileID = o.stringField("file_id", false, "", 0, 64)
 		args.ObjectKey = o.stringField("object_key", false, "", 0, 512)

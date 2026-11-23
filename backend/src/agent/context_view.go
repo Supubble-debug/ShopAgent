@@ -24,7 +24,7 @@ func observationMessage(observation toolObservation) ChatMessage {
 	content := observationPrefix + raw + observationSuffix
 	read := false
 	switch observation.Tool {
-	case toolSearchProducts, toolSearchImage, toolSearchKnowledge, toolGetCart, toolListOrders, toolGetOrder, toolPreviewDiscount, toolListCoupons, toolListUserCoupons, toolListPromotions, toolListReviews:
+	case toolSearchProducts, toolCheckProductStock, toolSearchImage, toolSearchKnowledge, toolGetCart, toolListOrders, toolGetOrder, toolPreviewDiscount, toolListCoupons, toolListUserCoupons, toolListPromotions, toolListReviews:
 		read = true
 	}
 	return ChatMessage{Role: "user", Content: content, modelView: &observationModelView{originalContent: content, raw: raw, pinned: !read || !observation.OK || observation.Operation != nil}}

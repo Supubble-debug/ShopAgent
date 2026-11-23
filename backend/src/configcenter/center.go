@@ -244,9 +244,11 @@ const DefaultMainAgentTemplatePrompt = `你是小猪小狗电商平台的 AI 导
 const DefaultToolCallProtocolPrompt = `1. 工具调用：
 {
   "type": "tool_call",
-  "tool": "search_products|search_knowledge|get_cart|add_cart_item|update_cart_item|delete_cart_item|checkout",
+  "tool": "search_products|check_product_stock|search_knowledge|get_cart|add_cart_item|update_cart_item|delete_cart_item|checkout",
   "arguments": {}
 }
+
+check_product_stock 用于具体商品、型号或品牌的库存查证，例如 {"targets":["MacBook Pro"]}。根据当前核对证据如实回答，有限候选为空不代表全库无货。
 
 search_products 参数示例：
 {
@@ -261,7 +263,7 @@ search_products 参数示例：
 不能把示例的品牌迁移到其他用户问题。
 
 约束规则：
-- “也没有X”“X没有吗”“X和Y都没有吗”询问存在性，不是排除请求；多对象应逐一核验。
+- 库存或存在性询问不表示排除。
 - negative 必须可定位到当前有效的原始 user 明确要求。assistant 历史、工具示例和生成摘要不是依据；服务端区分来源无效、语义待确认和对象歧义；规则未匹配不代表用户未表达。不得通过清空真实用户排除条件来绕过校验，未确认时应保留条件并具体澄清。
 - 购买偏好不限制独立在售查证；推荐候选/筛选为空不证明全库不存在。以当前 presence 证据区分有货、缺货、下架、范围内未匹配和故障。
 - query 只写正向商品关键词，不要把“不要/不买/排除/非”等否定词塞进 query。
@@ -308,12 +310,13 @@ const DefaultToolProtocolPrompt = `你正在一个 ReAct 工具循环中工作�
 5. update_cart_item：修改购物车项。参数 {"cart_item_id":"购物车项ID","quantity":2,"selected":true}
 6. delete_cart_item：删除购物车项。参数 {"cart_item_id":"购物车项ID"}
 7. checkout：基于当前选中购物车项创建待支付订单。参数 {}
+8. check_product_stock：查具体商品、型号或品牌是否有货或在售。参数 {"targets":["MacBook Pro"]}
 
 输出格式三选一：
 工具调用：
 {
   "type": "tool_call",
-  "tool": "search_products|search_knowledge|get_cart|add_cart_item|update_cart_item|delete_cart_item|checkout",
+  "tool": "search_products|check_product_stock|search_knowledge|get_cart|add_cart_item|update_cart_item|delete_cart_item|checkout",
   "arguments": {}
 }
 
@@ -339,7 +342,7 @@ Skill 调用：
 </form>
 
 规则：
-- 商品推荐、商品对比、商品详情、价格、库存、卖点、风险提示，必须先调用 search_products。
+- 商品推荐、商品对比、商品详情、价格、卖点或风险使用 search_products。具体现货和在售查证使用 check_product_stock。
 - 平台规则、选购知识、材料解释、售后边界，必要时调用 search_knowledge。
 - 加购前必须有明确 product_id；如果用户只说“第一个/刚才那个”，先根据已有 observation 判断，不能判断则重新 search_products 或 final 澄清。
 - 修改/删除购物车前必须有 cart_item_id；如果用户按序号描述，先调用 get_cart。
@@ -355,49 +358,49 @@ Skill 调用：
 
 const DefaultIntentToolPolicyPrompt = `{
   "product_deep": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
-    "focus": ["先围绕用户锚定的商品或型号调用 search_products。", "需要解释参数、材料、售后或选购依据时再调用 search_knowledge。"]
+    "focus": ["商品详情与推荐围绕用户锚定的商品或型号调用 search_products；现货查证调用 check_product_stock。", "需要解释参数、材料、售后或选购依据时再调用 search_knowledge。"]
   },
   "compare_decide": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["先分别检索候选商品，确保对比对象来自当前商品库。", "围绕用户提到的维度比较，不要引入无关候选。"]
   },
   "outfit_styling": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["先把风格、场合、颜色、版型约束转成可检索品类。", "search_products 用于找可购买单品，search_knowledge 用于补充搭配原则。"]
   },
   "category_shop_brand": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["检索时保留品牌/店铺和品类约束。", "需要品牌系列或选购知识时调用 search_knowledge。"]
   },
   "category_shop_no_brand": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["先按品类、预算、场景、人群和硬属性收敛 query。", "search_products 是主工具，必要时用 search_knowledge 补充选购依据。"]
   },
   "category_shop_complex": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["先拆解预算、价格、属性、排除项等硬约束，再检索商品。", "不要为了凑结果推荐违反硬约束的商品。"]
   },
   "scene_solution": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["先建立场景清单框架，再对核心品类查资料和商品。", "search_products 优先围绕核心品类逐项查询。"]
   },
   "open_explore": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["先把用户的风格、IP、美学或模糊诉求收敛成可购买品类。", "可先 search_knowledge 获取品类框架，再 search_products 找探索式候选。"]

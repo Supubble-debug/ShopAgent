@@ -366,7 +366,7 @@ func (r *Runtime) productSemanticExclusions(ctx context.Context, run domain.Agen
 			}
 		}
 		mode := preferenceModality(source.UserQuery)
-		if uncovered != 1 || mode == "question" || mode == "reported" || mode == "conditional" || len(productInquiryTargets(source.UserQuery)) > 0 {
+		if uncovered != 1 || mode == "question" || mode == "reported" || mode == "conditional" {
 			continue
 		}
 		contextRun, cards, err := r.preferenceContextProducts(ctx, messages[:index])
@@ -513,7 +513,7 @@ func sameSelectionBrand(first, second string, labels []string) bool {
 func productSelectionOverrides(sources domain.ProductUserSources, products []domain.ProductCard, exclusions []userExclusion, categories []domain.Category) (map[string][]string, []domain.ProductCard) {
 	sources = productPreferenceTaskSources(sources, categories)
 	object := selectionObject(sources.Current.Content)
-	if object == "" || productInquiryTargets(sources.Current.Content) != nil || businessCommandObject.MatchString(object) {
+	if object == "" || preferenceModality(sources.Current.Content) == "question" || businessCommandObject.MatchString(object) {
 		return nil, nil
 	}
 	matches := namedSelectionCards(object, products, categories)
@@ -522,7 +522,7 @@ func productSelectionOverrides(sources domain.ProductUserSources, products []dom
 			prior := sources.History[i]
 			ids := uniqueNonEmpty(prior.ProductIDs)
 			for _, evidence := range prior.ToolEvidence {
-				if evidence.Speaker == "tool" && evidence.Tool == toolSearchProducts && evidence.Status == "ok" && evidence.RunID == prior.RunID {
+				if evidence.Speaker == "tool" && (evidence.Tool == toolCheckProductStock || evidence.Tool == toolSearchProducts) && evidence.Status == "ok" && evidence.RunID == prior.RunID {
 					ids = appendUnique(ids, evidence.InquiryDisplayIDs...)
 				}
 			}
@@ -534,7 +534,7 @@ func productSelectionOverrides(sources domain.ProductUserSources, products []dom
 					}
 				}
 			}
-			if len(ids) != 0 || len(productInquiryTargets(prior.UserQuery)) != 0 {
+			if len(ids) != 0 || hasStockEvidence(prior) {
 				break
 			}
 		}

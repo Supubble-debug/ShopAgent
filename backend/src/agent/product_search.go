@@ -18,13 +18,11 @@ type productSearchState struct {
 	categories []domain.Category
 	selection  recommendationQueryDecision
 
-	searchStatus   string
-	categoryScope  productCategoryScope
-	currentPrice   *productPriceConstraint
-	inquiryTargets []string
-	inventory      *domain.ProductPresenceReport
-	candidates     []domain.ProductCard
-	candidateIDs   []string
+	searchStatus  string
+	categoryScope productCategoryScope
+	currentPrice  *productPriceConstraint
+	candidates    []domain.ProductCard
+	candidateIDs  []string
 
 	overrides map[string][]string
 	eligible  []domain.ProductCard
@@ -77,10 +75,6 @@ func (r *Runtime) runProductSearch(ctx context.Context, search *productSearchSta
 
 func (s *productSearchState) completeObservation(observation toolObservation) toolObservation {
 	observation.excludedProducts = s.dropped.excluded
-	if s.inventory != nil {
-		observation.Result["inquiry_category_only"] = len(s.inquiryTargets) == 1 && categoryScopeMatchesInquiry(s.categoryScope, s.inquiryTargets[0])
-		attachProductInventory(&observation, *s.inventory, s.exclusions, s.currentPrice)
-	}
 	if s.selection.UserScope != "" {
 		attachRecommendationSearch(&observation, s.selection, s.categoryScope, s.searchStatus)
 	}

@@ -61,6 +61,24 @@ func TestIntentToolPolicyAllowsNonGuideSkills(t *testing.T) {
 	}
 }
 
+func TestStockToolPolicyRespectsGuideAndExplicitDisable(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy, route, intent string
+		allowed                     bool
+	}{
+		{"legacy guide", `{"product_deep":{"tools":["search_products"]}}`, "guide", "product_deep", true},
+		{"disabled", `{"product_deep":{"tools":["search_products","check_product_stock"],"disabled":["check_product_stock"]}}`, "guide", "product_deep", false},
+		{"non-guide", `{"cart_service":{"tools":["get_cart","check_product_stock"]}}`, "non_guide", "cart_service", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runtime{configs: configcenter.NewMemoryCenter([]domain.AppConfig{{ConfigKey: "agent.prompt.intent_tool_policy", ConfigValue: tc.policy}})}
+			if got := r.toolAllowedForPlan(t.Context(), runPlan{Route: tc.route, Intent: tc.intent}, toolCheckProductStock); got != tc.allowed {
+				t.Fatalf("stock tool allowed = %t, want %t", got, tc.allowed)
+			}
+		})
+	}
+}
+
 func TestCartServiceAllowsPartialCheckoutTools(t *testing.T) {
 	runtime := &Runtime{configs: configcenter.NewMemoryCenter(configcenter.DefaultConfigs(""))}
 	plan := runPlan{Route: "non_guide", Intent: "cart_service"}

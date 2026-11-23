@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -53,7 +54,7 @@ func (r *Runtime) toolFocusPrompt(ctx context.Context, plan runPlan) string {
 	lines := append([]string{}, policy.Focus...)
 	if containsString(policy.Tools, toolSearchProducts) {
 		lines = append(lines,
-			"商品推荐、商品对比、价格、库存必须先调用 search_products；用户明确指定资料查证时可直接 search_knowledge。",
+			"商品推荐、商品对比和推荐价格使用 search_products；用户明确指定资料查证时可直接 search_knowledge。",
 			"negative 只接受原始用户表达的排除或避开偏好。依据已筛选候选推荐，模糊偏好结合对话自然处理。命中排除条件的具体商品由服务端在回答末尾统一说明，无需在正文重复列举。预算只对明确的单品人民币价格边界做硬过滤；整套预算按组合与实际标价说明。空结果可自然说明本次检索未匹配。",
 			"调用 search_products 时，query 优先使用品牌/产品线/核心品类/明确型号，保持短而稳定；写代码、做演示、办公、通勤、送礼等使用场景不要塞进首次检索 query。",
 		)
@@ -189,10 +190,21 @@ func (r *Runtime) policyForPlan(ctx context.Context, plan runPlan) intentToolPol
 			continue
 		}
 		if policy, ok := policies[key]; ok {
-			return normalizeIntentToolPolicy(policy)
+			return stockToolPolicy(normalizeIntentToolPolicy(policy), plan)
 		}
 	}
-	return intentToolPolicy{Tools: []string{toolSearchProducts, toolSearchKnowledge}}
+	return stockToolPolicy(intentToolPolicy{Tools: []string{toolSearchProducts, toolSearchKnowledge}}, plan)
+}
+
+func stockToolPolicy(policy intentToolPolicy, plan runPlan) intentToolPolicy {
+	if plan.Route != "guide" || isToolIntent(plan.Intent) || containsString(policy.Disabled, toolCheckProductStock) {
+		policy.Tools = slices.DeleteFunc(policy.Tools, func(tool string) bool { return tool == toolCheckProductStock })
+	} else if containsString(policy.Tools, toolSearchProducts) && !containsString(policy.Disabled, toolSearchProducts) {
+		// Guide policies saved before this tool existed can use it as well.
+		policy.Tools = appendUnique(policy.Tools, toolCheckProductStock)
+		sort.Strings(policy.Tools)
+	}
+	return policy
 }
 
 func parseIntentToolPolicies(raw string) map[string]intentToolPolicy {
@@ -282,26 +294,27 @@ func toolDescriptions() map[string]string {
 	descriptions := map[string]string{
 		toolPlanCartUpdates: `分配/恢复本 Run 不可变购物车动作计划，只允许服务端从持久化用户消息核验的单目标明确数量/选中更新或明确连续数量修改。参数 {"cart_item_id":"ID","mode":"merged"}，mode 可选 merged（新计划默认，优先合并可合并更新）/sequential（独立动作按依赖顺序）；省略 mode 时若已有计划则原样恢复。拒绝 null、未知/重复字段。返回服务端 action_ref，执行时放 tool_call 顶层，禁止放 arguments。请求不明确须 final 请求澄清，不得伪造引用或新计划。`,
 
-		toolSearchProducts:  `搜索当前商品库，用于查找可推荐商品、价格、库存、卖点和风险；只允许推荐 relevance_status=ok 的商品。参数 {"query":"正向商品关键词，2-4个词，不要包含否定词","limit":5,"constraints":{"brands":[],"terms":[],"categories":[]},"negative":{"brands":[],"terms":[],"categories":[]}}。用户说“不要/不买/排除/非 某品牌或属性”时，query 只放正向需求，把被排除项放到 negative。`,
-		toolSearchImage:     `按图片向量检索相似商品，用于拍照找货、图片找同款、识图搜商品。参数 {"file_id":"上传文件ID，可为空","object_key":"MinIO对象key，可为空","image_url":"外部 http(s) 图片URL，可为空","limit":5}；如果本轮用户已上传图片，优先只传 {"limit":5}，或传 file_id；合法 API 文件 URL 可兼容归一化为 file_id。`,
-		toolSearchKnowledge: `搜索知识库资料，用于查找选购依据、场景清单、平台规则、材料解释和售后边界。参数 {"query":"需要查证的问题","limit":3,"product_id":"可选的明确商品ID","document_title":"可选的准确文档标题","document_id":"可选的已确认文档ID"}。指定文档标题先定位，唯一匹配才查询其片段；歧义需用户澄清、未找到不回退全库。query可为空，但必须提供可靠商品或文档范围，按既有TopK和预算读取该范围部分证据；非空query做关键词搜索。同一可靠范围内关键词正常零命中时，工具会补读一次有限片段，retrieval_attempts保留两次实际查询，不放宽来源。关键词零命中不代表资料不存在，补读片段也不代表事实充分或已读全文。与product_id同时给出取交集。传 product_id 时仅查询该商品明确关联的资料，未绑定资料不属于该范围；不传时保留独立资料查询。`,
-		toolGetCart:         `读取当前用户购物车，用于确认 cart_item_id、选中状态和数量。参数 {}。`,
-		toolAddCartItem:     `加入购物车；product_id 必填非空字符串，最多64字符。参数 {"product_id":"商品ID","sku_id":"SKU ID","quantity":1}。sku_id 可选字符串，最多64字符，缺失默认空字符串以选择默认SKU；quantity 可选整数1..2147483647，仅缺失默认1，显式0或负数拒绝。`,
-		toolUpdateCartItem:  `修改购物车项数量或选中状态；cart_item_id 必填非空字符串，最多64字符。参数 {"cart_item_id":"购物车项ID","quantity":2,"selected":true}。quantity 可选整数1..2147483647；selected 可选boolean；两者至少提供一个，selected=false 是有效更新，无默认更新字段。`,
-		toolDeleteCartItem:  `删除购物车项；cart_item_id 必填非空字符串，最多64字符。参数 {"cart_item_id":"购物车项ID"}。`,
-		toolCheckout:        `基于当前选中购物车项创建待支付订单。无参数，只接受 {} 或省略 arguments；不接受 null 或任何字段。`,
-		toolListOrders:      `查询当前用户订单列表，用于订单、物流、售后前置定位。参数 {"status":"可选订单状态","limit":5}。`,
-		toolGetOrder:        `查询当前用户单个订单详情。参数 {"order_id":"订单ID"}；用户未提供订单ID时先调用 list_orders。`,
-		toolPayOrder:        `支付待支付订单，推进本地虚拟支付状态。参数 {"order_id":"订单ID","method":"mock_balance"}；order_id 必填非空字符串，最多64字符。method 可选字符串，仅缺失默认 mock_balance；只允许规范值 mock_balance 和旧值 mock（自动归一化为 mock_balance），空字符串拒绝，大小写敏感。`,
-		toolCancelOrder:     `取消当前用户待支付订单。参数 {"order_id":"订单ID","reason":"取消原因"}；order_id 必填非空字符串，最多64字符；reason 可选字符串1..256字符，仅缺失默认“用户取消”，显式空白或超长拒绝。`,
-		toolConfirmReceipt:  `确认当前用户已发货订单收货。参数 {"order_id":"订单ID"}；order_id 必填非空字符串，最多64字符。`,
-		toolPreviewDiscount: `读取当前购物车优惠试算结果。参数 {}。`,
-		toolListCoupons:     `查询当前用户可领取优惠券。参数 {"limit":5}。`,
-		toolListUserCoupons: `查询当前用户已领取优惠券。参数 {"status":"可选状态","limit":5}。`,
-		toolClaimCoupon:     `领取优惠券。参数 {"coupon_id":"优惠券ID"}；coupon_id 必填非空字符串，最多64字符。`,
-		toolListPromotions:  `查询平台或商家促销活动。参数 {"merchant_id":"可选商家ID","limit":5}。`,
-		toolListReviews:     `查询商品可见评价并返回评分摘要。参数 {"product_id":"商品ID","limit":5}；必须明确 product_id。`,
-		toolCreateReview:    `对已完成订单项发布评价。参数 {"order_id":"订单ID","order_item_id":"订单项ID","rating":5,"content":"评价内容","tags":[]}；order_id、order_item_id 必填非空字符串，分别最多64字符；rating 必填整数1..5；content 必填非空字符串，最多65535 UTF-8字节；tags 可选字符串数组，仅缺失默认[]，最多20项，每项1..64字符。`,
+		toolSearchProducts:    `搜索当前商品库，用于查找可推荐商品、价格、卖点和风险；只允许推荐 relevance_status=ok 的商品。参数 {"query":"正向商品关键词，2-4个词，不要包含否定词","limit":5,"constraints":{"brands":[],"terms":[],"categories":[]},"negative":{"brands":[],"terms":[],"categories":[]}}。用户说“不要/不买/排除/非 某品牌或属性”时，query 只放正向需求，把被排除项放到 negative。`,
+		toolCheckProductStock: `只读核对商品、型号或品牌库存。参数 {"targets":["MacBook Pro"]}；只在用户明确限定价格时可加 min_price_cents/max_price_cents（人民币分）。`,
+		toolSearchImage:       `按图片向量检索相似商品，用于拍照找货、图片找同款、识图搜商品。参数 {"file_id":"上传文件ID，可为空","object_key":"MinIO对象key，可为空","image_url":"外部 http(s) 图片URL，可为空","limit":5}；如果本轮用户已上传图片，优先只传 {"limit":5}，或传 file_id；合法 API 文件 URL 可兼容归一化为 file_id。`,
+		toolSearchKnowledge:   `搜索知识库资料，用于查找选购依据、场景清单、平台规则、材料解释和售后边界。参数 {"query":"需要查证的问题","limit":3,"product_id":"可选的明确商品ID","document_title":"可选的准确文档标题","document_id":"可选的已确认文档ID"}。指定文档标题先定位，唯一匹配才查询其片段；歧义需用户澄清、未找到不回退全库。query可为空，但必须提供可靠商品或文档范围，按既有TopK和预算读取该范围部分证据；非空query做关键词搜索。同一可靠范围内关键词正常零命中时，工具会补读一次有限片段，retrieval_attempts保留两次实际查询，不放宽来源。关键词零命中不代表资料不存在，补读片段也不代表事实充分或已读全文。与product_id同时给出取交集。传 product_id 时仅查询该商品明确关联的资料，未绑定资料不属于该范围；不传时保留独立资料查询。`,
+		toolGetCart:           `读取当前用户购物车，用于确认 cart_item_id、选中状态和数量。参数 {}。`,
+		toolAddCartItem:       `加入购物车；product_id 必填非空字符串，最多64字符。参数 {"product_id":"商品ID","sku_id":"SKU ID","quantity":1}。sku_id 可选字符串，最多64字符，缺失默认空字符串以选择默认SKU；quantity 可选整数1..2147483647，仅缺失默认1，显式0或负数拒绝。`,
+		toolUpdateCartItem:    `修改购物车项数量或选中状态；cart_item_id 必填非空字符串，最多64字符。参数 {"cart_item_id":"购物车项ID","quantity":2,"selected":true}。quantity 可选整数1..2147483647；selected 可选boolean；两者至少提供一个，selected=false 是有效更新，无默认更新字段。`,
+		toolDeleteCartItem:    `删除购物车项；cart_item_id 必填非空字符串，最多64字符。参数 {"cart_item_id":"购物车项ID"}。`,
+		toolCheckout:          `基于当前选中购物车项创建待支付订单。无参数，只接受 {} 或省略 arguments；不接受 null 或任何字段。`,
+		toolListOrders:        `查询当前用户订单列表，用于订单、物流、售后前置定位。参数 {"status":"可选订单状态","limit":5}。`,
+		toolGetOrder:          `查询当前用户单个订单详情。参数 {"order_id":"订单ID"}；用户未提供订单ID时先调用 list_orders。`,
+		toolPayOrder:          `支付待支付订单，推进本地虚拟支付状态。参数 {"order_id":"订单ID","method":"mock_balance"}；order_id 必填非空字符串，最多64字符。method 可选字符串，仅缺失默认 mock_balance；只允许规范值 mock_balance 和旧值 mock（自动归一化为 mock_balance），空字符串拒绝，大小写敏感。`,
+		toolCancelOrder:       `取消当前用户待支付订单。参数 {"order_id":"订单ID","reason":"取消原因"}；order_id 必填非空字符串，最多64字符；reason 可选字符串1..256字符，仅缺失默认“用户取消”，显式空白或超长拒绝。`,
+		toolConfirmReceipt:    `确认当前用户已发货订单收货。参数 {"order_id":"订单ID"}；order_id 必填非空字符串，最多64字符。`,
+		toolPreviewDiscount:   `读取当前购物车优惠试算结果。参数 {}。`,
+		toolListCoupons:       `查询当前用户可领取优惠券。参数 {"limit":5}。`,
+		toolListUserCoupons:   `查询当前用户已领取优惠券。参数 {"status":"可选状态","limit":5}。`,
+		toolClaimCoupon:       `领取优惠券。参数 {"coupon_id":"优惠券ID"}；coupon_id 必填非空字符串，最多64字符。`,
+		toolListPromotions:    `查询平台或商家促销活动。参数 {"merchant_id":"可选商家ID","limit":5}。`,
+		toolListReviews:       `查询商品可见评价并返回评分摘要。参数 {"product_id":"商品ID","limit":5}；必须明确 product_id。`,
+		toolCreateReview:      `对已完成订单项发布评价。参数 {"order_id":"订单ID","order_item_id":"订单项ID","rating":5,"content":"评价内容","tags":[]}；order_id、order_item_id 必填非空字符串，分别最多64字符；rating 必填整数1..5；content 必填非空字符串，最多65535 UTF-8字节；tags 可选字符串数组，仅缺失默认[]，最多20项，每项1..64字符。`,
 	}
 	for tool := range writeToolFields {
 		descriptions[tool] += ` 参数必须为JSON对象；拒绝未知字段、重复字段、显式null和类型错误。字符串去除首尾空白后校验长度；整数不接受字符串、小数或指数形式。失败返回 error.code、error.field、error.reason，按错误修正后再调用。`
@@ -313,17 +326,18 @@ func toolDescriptions() map[string]string {
 	descriptions[toolClaimCoupon] += ` 新用户消息/Run 可再次提出领取，仍须遵守库存及 per_user_limit；不同Run不按相同参数永久去重。`
 	descriptions[toolCreateReview] += ` 新操作仍遵守订单项唯一约束，不能把另一操作已有的评价当成本次成功。`
 	readContracts := map[string]string{
-		toolSearchProducts:  `query必填非空字符串，最多1024字符；limit整数1..10，仅缺失默认5。constraints/negative仅接受brands/terms/categories数组，每类最多20项，元素非空字符串，品牌最多64字符，词/类目最多128字符；空对象、空数组有效。rerank_model_enabled/llm_filter_enabled可选boolean，false有效，缺失沿用配置。`,
-		toolSearchImage:     `limit整数1..10，仅缺失默认5。file_id/object_key/image_url可选字符串，最多64/512/2048字符，允许空字符串。URL只接受带host的http(s)或合法API文件路径；归一化后file_id优先于object_key，后者优先于外部URL。全部显式字段通过校验且来源为空后才使用图片附件；不能用附件掩盖非法字段。可省略arguments或用{}走附件回退。`,
-		toolSearchKnowledge: `query可缺失或为空，最多1024字符；document_title最多256字符；document_id/product_id最多64字符，允许空字符串。query和三种范围至少一个非空；limit整数1..8，仅缺失默认3。必须提供arguments对象，可信标题覆盖前也先校验原始参数，不会洗掉重复字段或类型错误。`,
-		toolGetCart:         `无参数，仅接受省略arguments或{}。`,
-		toolListOrders:      `status可省略或传空字符串表示不筛选；可查询状态为pending_payment、pending_ship、shipped、completed、canceled、closed_timeout、refund_requested、refunded。limit整数1..10，仅缺失默认5；可省略arguments或用{}。`,
-		toolGetOrder:        `order_id必填非空字符串，最多64字符；arguments必须为对象。`,
-		toolPreviewDiscount: `无参数，仅接受省略arguments或{}。`,
-		toolListCoupons:     `limit整数1..20，仅缺失默认5；可省略arguments或用{}。`,
-		toolListUserCoupons: `status可省略或传空字符串表示不筛选；仅允许unused、used、expired，按持久化状态精确筛选，不根据有效期自动改写状态。limit整数1..20，仅缺失默认5；可省略arguments或用{}。`,
-		toolListPromotions:  `merchant_id可选字符串，最多64字符，缺失/空字符串不筛选；limit整数1..20，仅缺失默认5；可省略arguments或用{}。`,
-		toolListReviews:     `product_id必填非空字符串，最多64字符；limit整数1..20，仅缺失默认5；arguments必须为对象。`,
+		toolSearchProducts:    `query必填非空字符串，最多1024字符；limit整数1..10，仅缺失默认5。constraints/negative仅接受brands/terms/categories数组，每类最多20项，元素非空字符串，品牌最多64字符，词/类目最多128字符；空对象、空数组有效。rerank_model_enabled/llm_filter_enabled可选boolean，false有效，缺失沿用配置。`,
+		toolCheckProductStock: `targets必填，1..4 个非空字符串，每项最多128字、8个词。min_price_cents/max_price_cents是可选的非负整数，价格下限不能超过上限。`,
+		toolSearchImage:       `limit整数1..10，仅缺失默认5。file_id/object_key/image_url可选字符串，最多64/512/2048字符，允许空字符串。URL只接受带host的http(s)或合法API文件路径；归一化后file_id优先于object_key，后者优先于外部URL。全部显式字段通过校验且来源为空后才使用图片附件；不能用附件掩盖非法字段。可省略arguments或用{}走附件回退。`,
+		toolSearchKnowledge:   `query可缺失或为空，最多1024字符；document_title最多256字符；document_id/product_id最多64字符，允许空字符串。query和三种范围至少一个非空；limit整数1..8，仅缺失默认3。必须提供arguments对象，可信标题覆盖前也先校验原始参数，不会洗掉重复字段或类型错误。`,
+		toolGetCart:           `无参数，仅接受省略arguments或{}。`,
+		toolListOrders:        `status可省略或传空字符串表示不筛选；可查询状态为pending_payment、pending_ship、shipped、completed、canceled、closed_timeout、refund_requested、refunded。limit整数1..10，仅缺失默认5；可省略arguments或用{}。`,
+		toolGetOrder:          `order_id必填非空字符串，最多64字符；arguments必须为对象。`,
+		toolPreviewDiscount:   `无参数，仅接受省略arguments或{}。`,
+		toolListCoupons:       `limit整数1..20，仅缺失默认5；可省略arguments或用{}。`,
+		toolListUserCoupons:   `status可省略或传空字符串表示不筛选；仅允许unused、used、expired，按持久化状态精确筛选，不根据有效期自动改写状态。limit整数1..20，仅缺失默认5；可省略arguments或用{}。`,
+		toolListPromotions:    `merchant_id可选字符串，最多64字符，缺失/空字符串不筛选；limit整数1..20，仅缺失默认5；可省略arguments或用{}。`,
+		toolListReviews:       `product_id必填非空字符串，最多64字符；limit整数1..20，仅缺失默认5；arguments必须为对象。`,
 	}
 	for tool, contract := range readContracts {
 		descriptions[tool] += " " + contract + ` 所有参数必须符合严格JSON契约：拒绝null、未知/重复字段（含嵌套）、错类型、0/负数/超限limit；整数不接受字符串、小数或指数。字符串去首尾空白后校验。失败返回error.code、error.field、error.reason，按可定位字段路径修正后重试，不能把参数错误当成健康空结果。`

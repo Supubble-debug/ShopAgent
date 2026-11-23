@@ -76,7 +76,7 @@ func inquiryRun(t *testing.T, st *store.MySQLStore, session domain.ChatSession, 
 }
 func mustPresence(t *testing.T, obs toolObservation) domain.ProductPresenceReport {
 	t.Helper()
-	if !obs.OK || obs.Result["purpose"] != "existence" || obs.Result["negative_applied"] != false {
+	if obs.Tool != toolCheckProductStock || !obs.OK || len(obs.ProductIDs) != 0 || obs.Result["purpose"] != "existence" || obs.Result["negative_applied"] != false {
 		t.Fatal(observationForModel(obs))
 	}
 	v, ok := obs.Result["presence"].(domain.ProductPresenceReport)
@@ -95,18 +95,18 @@ func TestProductInquiryCatalogEvidenceMatrixMySQL(t *testing.T) {
 		text, raw, expected string
 		targets             int
 	}{
-		{"也没有macbook pro", `{"query":"macbook pro","limit":1}`, "in_stock", 1},
-		{"macbook pro和air都没有吗", `{"query":"macbook","limit":1}`, "in_stock", 2},
-		{"我不买苹果，但想知道有没有 MacBook", `{"query":"MacBook","limit":1,"negative":{"brands":["苹果","Apple"]}}`, "in_stock", 1},
-		{"TestBook Empty有货吗", `{"query":"TestBook Empty"}`, "out_of_stock", 1},
-		{"TestBook Inactive在售吗", `{"query":"TestBook Inactive"}`, "inactive", 1},
-		{"TestBook SKUEmpty有货吗", `{"query":"TestBook SKUEmpty"}`, "out_of_stock", 1},
-		{"有没有 DefinitelyMissing", `{"query":"DefinitelyMissing"}`, "no_match_in_lexical_scope", 1},
+		{"也没有macbook pro", `{"targets":["macbook pro"]}`, "in_stock", 1},
+		{"macbook pro和air都没有吗", `{"targets":["macbook pro","macbook air"]}`, "in_stock", 2},
+		{"我不买苹果，但想知道有没有 MacBook", `{"targets":["MacBook"]}`, "in_stock", 1},
+		{"TestBook Empty有货吗", `{"targets":["TestBook Empty"]}`, "out_of_stock", 1},
+		{"TestBook Inactive在售吗", `{"targets":["TestBook Inactive"]}`, "inactive", 1},
+		{"TestBook SKUEmpty有货吗", `{"targets":["TestBook SKUEmpty"]}`, "out_of_stock", 1},
+		{"有没有 DefinitelyMissing", `{"targets":["DefinitelyMissing"]}`, "no_match_in_lexical_scope", 1},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
 			run, _ := inquiryRun(t, st, session, tc.text)
 			// Deliberately no context override: production scoped persisted source lookup.
-			obs := r.executeTool(t.Context(), run, reactAction{Tool: toolSearchProducts, Arguments: json.RawMessage(tc.raw)}, toolExecutionContext{})
+			obs := r.executeTool(t.Context(), run, reactAction{Tool: toolCheckProductStock, Arguments: json.RawMessage(tc.raw)}, toolExecutionContext{})
 			presence := mustPresence(t, obs)
 			if len(presence.Targets) != tc.targets {
 				t.Fatal(presence)
@@ -135,9 +135,9 @@ func TestProductInquiryCatalogEvidenceMatrixMySQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer db.Exec(`RENAME TABLE inquiry_products_unavailable TO products`)
-		run, _ := inquiryRun(t, st, session, "有没有 MacBook")
-		obs := r.toolSearchProducts(t.Context(), run, json.RawMessage(`{"query":"MacBook"}`))
-		if obs.OK || obs.Result["result_kind"] != "query_error" || obs.Result["execution_status"] != "error" {
+		obs := r.toolCheckProductStock(t.Context(), json.RawMessage(`{"targets":["MacBook"]}`))
+		report, _ := obs.Result["presence"].(domain.ProductPresenceReport)
+		if obs.OK || obs.Result["result_kind"] != "query_error" || obs.Result["execution_status"] != "error" || report.ExecutionStatus != "error" || len(report.Targets) != 0 || report.PlatformAbsenceProven {
 			t.Fatal(observationForModel(obs))
 		}
 		evidence = append(evidence, map[string]any{"case": "SQL table unavailable in isolated DB only", "observation": obs})
@@ -202,8 +202,16 @@ func TestProductNegativePreferencesAndLatestCorrectionMySQL(t *testing.T) {
 // Verifies the persisted source path and the actual emitted answer, even when
 // history contains an incorrect availability assertion and an obsolete prompt.
 func TestProductInquiryRawHistoryMockModelFactChainMySQL(t *testing.T) {
-	for _, history := range []bool{false, true} {
-		t.Run(fmt.Sprintf("history_%t", history), func(t *testing.T) {
+	for _, tc := range []struct {
+		question, answer, availability string
+		targets, productNames          []string
+		history                        bool
+	}{
+		{"MacBook Pro 有货吗", "刚核对过，MacBook Pro 14 当前有货。", "in_stock", []string{"MacBook Pro"}, []string{"MacBook Pro 14"}, false},
+		{"macbook pro和air都没有吗", "刚核对过，MacBook Pro 14 和 MacBook Air 13 当前都有货。", "in_stock", []string{"macbook pro", "macbook air"}, []string{"MacBook Pro 14", "MacBook Air 13"}, true},
+		{"TestBook Empty 在售吗", "TestBook Empty 仍在售，但当前缺货。", "out_of_stock", []string{"TestBook Empty"}, []string{"TestBook Empty"}, false},
+	} {
+		t.Run(tc.question, func(t *testing.T) {
 			db, st, r, session := inquiryFixture(t)
 			// Existing published prompt versions may still carry the bad sample.
 			// Server validation and mandatory runtime rules must survive that override.
@@ -211,7 +219,7 @@ func TestProductInquiryRawHistoryMockModelFactChainMySQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			var old domain.AgentRun
-			if history {
+			if tc.history {
 				old, _ = inquiryRun(t, st, session, "也没有macbook pro")
 				if !st.UpdateRunResult(t.Context(), old.AccountID, old.RunID, "用户不要苹果；平台没有 MacBook Pro", `[]`, `[]`, `[]`) {
 					t.Fatal("history result")
@@ -222,10 +230,7 @@ func TestProductInquiryRawHistoryMockModelFactChainMySQL(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			question := "也没有macbook pro"
-			if history {
-				question = "macbook pro和air都没有吗"
-			}
+			question := tc.question
 			run, message := inquiryRun(t, st, session, question)
 			var mu sync.Mutex
 			inputs := [][]ChatMessage{}
@@ -257,14 +262,37 @@ func TestProductInquiryRawHistoryMockModelFactChainMySQL(t *testing.T) {
 				}
 				inputs = append(inputs, in.Messages)
 				streamCalls++
-				text := `{"type":"tool_call","tool":"search_products","arguments":{"query":"MacBook","limit":1,"negative":{"brands":["苹果","Apple"],"terms":["MacBook"]}}}`
-				if streamCalls == 2 {
-					text = `{"type":"tool_call","tool":"search_products","arguments":{"query":"MacBook","limit":1}}`
-				}
-				if streamCalls == 3 {
-					text = "<final>本地模拟最终输出，仅用于完成协议。</final>"
-				}
-				if streamCalls > 3 {
+				last := in.Messages[len(in.Messages)-1].Content
+				var text string
+				switch streamCalls {
+				case 1:
+					if !strings.Contains(in.Messages[0].Content, "用 check_product_stock") {
+						t.Error("stock protocol was not added to the runtime prompt")
+					}
+					raw, _ := json.Marshal(reactAction{Type: "tool_call", Tool: toolCheckProductStock, Arguments: mustStockArguments(tc.targets)})
+					text = string(raw)
+				case 2:
+					var observed struct {
+						Tool, Message string
+						OK            bool
+						Result        struct {
+							Presence domain.ProductPresenceReport
+						}
+					}
+					err := json.Unmarshal([]byte(strings.TrimSuffix(strings.TrimPrefix(last, observationPrefix), observationSuffix)), &observed)
+					if err != nil || observed.Tool != toolCheckProductStock || !observed.OK ||
+						len(observed.Result.Presence.Targets) != len(tc.targets) ||
+						observed.Result.Presence.PlatformAbsenceProven {
+						t.Error("mock model did not receive verified stock evidence", err, last)
+					}
+					for i, target := range observed.Result.Presence.Targets {
+						if i >= len(tc.targets) || target.Target != tc.targets[i] || len(target.Items) != 1 ||
+							!strings.Contains(target.Items[0].Name, tc.productNames[i]) || target.Items[0].Availability != tc.availability {
+							t.Error("wrong current stock evidence", target)
+						}
+					}
+					text = "<final>" + tc.answer + "<item>p_inquiry_pro</item></final>"
+				default:
 					t.Error("unexpected model calls")
 					w.WriteHeader(500)
 					return
@@ -282,13 +310,19 @@ func TestProductInquiryRawHistoryMockModelFactChainMySQL(t *testing.T) {
 			if err := r.Stream(t.Context(), run, message, func(e domain.SSEEvent) error { events = append(events, e); return nil }); err != nil {
 				t.Fatal(err)
 			}
-			if streamCalls != 0 || len(inputs) != 0 {
-				t.Fatal("a verified stock inquiry should use one unified read and a server-owned answer", streamCalls)
+			if streamCalls != 2 || len(inputs) != 2 {
+				t.Fatal("expected model tool call and streamed final answer", streamCalls)
 			}
-			text, _, _ := preferenceEventChannels(events)
-			if !strings.Contains(text, "MacBook Pro 14") || strings.Contains(text, "INVENTED_SUMMARY") || strings.Contains(text, "平台没有") ||
-				history && !strings.Contains(text, "MacBook Air 13") {
-				t.Fatal(text)
+			text, content, _ := preferenceEventChannels(events)
+			if text != tc.answer || content != tc.answer || strings.Contains(text, "INVENTED_SUMMARY") || strings.Contains(text, "平台没有") {
+				t.Fatal(text, content)
+			}
+			for _, event := range events {
+				for _, block := range []*domain.AgentBlock{event.Part, event.Block} {
+					if block != nil && block.Type == "product_card" {
+						t.Fatal("stock-only evidence must not authorize cards", block)
+					}
+				}
 			}
 			traces := st.ListAgentTrace(t.Context(), run.AccountID, run.RunID)
 			tools := []domain.AgentTraceEvent{}
@@ -297,7 +331,7 @@ func TestProductInquiryRawHistoryMockModelFactChainMySQL(t *testing.T) {
 					tools = append(tools, tr)
 				}
 			}
-			if len(tools) != 1 {
+			if len(tools) != 1 || tools[0].EventType != toolCheckProductStock {
 				t.Fatal("expected exactly one unified tool pass", len(tools))
 			}
 			var n int
@@ -305,24 +339,45 @@ func TestProductInquiryRawHistoryMockModelFactChainMySQL(t *testing.T) {
 			if n != 0 {
 				t.Fatal("read chain wrote business", n)
 			}
-			if events[len(events)-1].Type != "message_end" {
-				t.Fatal(events)
+			last := events[len(events)-1]
+			if last.Type != "message_end" || last.Generation == nil || last.Generation.TerminationReason != "final_complete" {
+				t.Fatal(last)
 			}
 			// Preserve chronological original source boundaries after actual DB retrieval.
 			sources, err := st.ProductUserSources(context.Background(), run.AccountID, run.RunID, time.Now().Add(-time.Hour), 5)
 			if err != nil || sources.Current.Content != question {
 				t.Fatal(sources, err)
 			}
-			if history && (len(sources.History) != 1 || sources.History[0].UserQuery != "也没有macbook pro") {
+			if tc.history && (len(sources.History) != 1 || sources.History[0].UserQuery != "也没有macbook pro") {
 				t.Fatal(sources)
 			}
-			contexttest.Write(t, map[string]any{"validation_kind": "real_isolated_mysql_with_local_http_mock_not_real_model_semantics", "source_run": run, "original_question": question, "with_bad_assistant_history": history, "model_stream_calls": streamCalls, "actual_model_inputs": inputs, "tool_traces": tools, "business_operation_count": n, "terminal_status": events[len(events)-1].RunStatus})
+			if !st.UpdateRunResult(t.Context(), run.AccountID, run.RunID, text, `[]`, `[]`, `[]`) {
+				t.Fatal("persist stock answer fixture")
+			}
+			st.UpdateRunStatus(t.Context(), run.AccountID, run.RunID, domain.RunStatusCompleted)
+			records := st.ListRecentConversationRecords(t.Context(), run.AccountID, run.SessionID, time.Now().Add(-time.Hour), 5)
+			found := false
+			for _, record := range records {
+				if record.RunID != run.RunID {
+					continue
+				}
+				for _, evidence := range record.ToolEvidence {
+					if evidence.Tool == toolCheckProductStock && evidence.StockInquiry && evidence.Historical && !evidence.ValidForCurrentInventory &&
+						len(evidence.ProductIDs) == 0 && len(evidence.InquiryDisplayIDs) == len(tc.targets) {
+						found = true
+					}
+				}
+			}
+			if !found {
+				t.Fatal("persisted stock trace should retain references without granting recommendation IDs", records)
+			}
+			contexttest.Write(t, map[string]any{"validation_kind": "real_isolated_mysql_with_local_http_mock_not_real_model_semantics", "source_run": run, "original_question": question, "with_bad_assistant_history": tc.history, "model_stream_calls": streamCalls, "actual_model_inputs": inputs, "tool_traces": tools, "business_operation_count": n, "terminal_status": events[len(events)-1].RunStatus})
 		})
 	}
 }
 
 func TestProductInquiryCatalogLiteralBoundsMySQL(t *testing.T) {
-	_, st, _, _ := inquiryFixture(t)
+	db, st, runtime, _ := inquiryFixture(t)
 	// Wildcards are literal, not an accidental full-catalog lookup.
 	for _, target := range []string{"%", "___"} {
 		r, err := st.LookupProductPresence(t.Context(), []string{target})
@@ -337,6 +392,14 @@ func TestProductInquiryCatalogLiteralBoundsMySQL(t *testing.T) {
 	got := []string{report.Targets[0].Items[0].ProductID, report.Targets[1].Items[0].ProductID}
 	if !reflect.DeepEqual(got, []string{"p_inquiry_pro", "p_inquiry_air"}) {
 		t.Fatal(got)
+	}
+	if _, err := db.Exec(`UPDATE products SET price=CASE WHEN product_id='p_inquiry_pro' THEN 500 ELSE 500.01 END WHERE product_id IN ('p_inquiry_pro','p_inquiry_air')`); err != nil {
+		t.Fatal(err)
+	}
+	stock := runtime.toolCheckProductStock(t.Context(), json.RawMessage(`{"targets":["MacBook"],"min_price_cents":50000,"max_price_cents":50000}`))
+	bounded := mustPresence(t, stock)
+	if len(bounded.Targets) != 1 || len(bounded.Targets[0].Items) != 1 || bounded.Targets[0].Items[0].ProductID != "p_inquiry_pro" {
+		t.Fatal(observationForModel(stock))
 	}
 }
 
@@ -382,10 +445,12 @@ func TestUnifiedProductInquiryPersistedPreferencesMySQL(t *testing.T) {
 		return run, obs
 	}
 	edit("不要苹果")
-	_, stock := search("macbook有没有", `{"query":"macbook"}`)
-	answer, display := inquiryAnswer(stock)
-	if len(stock.ProductIDs) != 0 || len(display) != 2 || !strings.Contains(answer, "有货（查询结果，未列入推荐，按“不要苹果”排除") {
-		t.Fatal(answer, display, observationForModel(stock))
+	stockRun, _ := inquiryRun(t, st, session, "macbook有没有")
+	stock := r.executeTool(ctx, stockRun, reactAction{Tool: toolCheckProductStock, Arguments: json.RawMessage(`{"targets":["MacBook"]}`)}, toolExecutionContext{})
+	presence := mustPresence(t, stock)
+	if len(presence.Targets) != 1 || len(presence.Targets[0].Items) != 2 ||
+		presence.Targets[0].Items[0].Availability != "in_stock" || presence.Targets[0].Items[1].Availability != "in_stock" {
+		t.Fatal(observationForModel(stock))
 	}
 	_, laptop := search("推荐几台笔记本", `{"query":"电脑","limit":1}`)
 	if !containsString(laptop.ProductIDs, "p_inquiry_other") || !containsString(laptop.DroppedProductIDs, "p_inquiry_pro") {
@@ -406,7 +471,7 @@ func TestUnifiedProductInquiryPersistedPreferencesMySQL(t *testing.T) {
 	if _, err := db.Exec(`UPDATE products SET name='MacBook Pro 140 电脑' WHERE product_id='p_inquiry_air'`); err != nil {
 		t.Fatal(err)
 	}
-	_, named := search("MacBook Pro 14有货吗", `{"query":"MacBook"}`)
+	named := r.toolCheckProductStock(ctx, json.RawMessage(`{"targets":["MacBook Pro 14"]}`))
 	report := mustPresence(t, named)
 	if len(report.Targets) != 1 || len(report.Targets[0].Items) != 1 || report.Targets[0].Items[0].ProductID != "p_inquiry_pro" {
 		t.Fatal(report)
@@ -433,9 +498,10 @@ func TestUnifiedProductInquiryDisplayCapDoesNotLimitRecommendationsMySQL(t *test
 	}
 	run, _ := inquiryRun(t, st, session, "不要苹果，但有没有 CatalogSeries")
 	obs := r.toolSearchProducts(ctx, run, json.RawMessage(`{"query":"CatalogSeries","limit":1}`))
-	presence := mustPresence(t, obs)
+	stock := r.toolCheckProductStock(ctx, json.RawMessage(`{"targets":["CatalogSeries"]}`))
+	presence := mustPresence(t, stock)
 	if len(presence.Targets) != 1 || !presence.Targets[0].Truncated || len(presence.Targets[0].Items) != 20 ||
-		len(obs.ProductIDs) != 1 || obs.ProductIDs[0] != "p_catalog_series_20" {
+		obs.Result["purpose"] != "recommendation" || obs.Result["presence"] != nil || len(obs.ProductIDs) != 1 || obs.ProductIDs[0] != "p_catalog_series_20" {
 		t.Fatal(observationForModel(obs))
 	}
 }
