@@ -144,7 +144,7 @@ public class AgentMessageRenderer {
         for (int i = 0; i < orders.length(); i++) {
             JSONObject order = orders.optJSONObject(i);
             if (order != null) {
-                card.addView(muted(order.optString("merchant_name", "商家") + " · ¥" + order.optString("total_amount", "0") + " · " + statusText(order.optString("status", ""))));
+                card.addView(muted(order.optString("merchant_name", "商家") + " · 应付 ¥" + order.optString("pay_amount", order.optString("total_amount", "0")) + " · " + statusText(order.optString("status", ""))));
             }
         }
         return card;
@@ -177,10 +177,20 @@ public class AgentMessageRenderer {
     }
 
     public View couponListCard(JSONObject block) {
-        return couponListCard(serviceItems(block, "coupons"));
+        return couponListCard(block, null);
+    }
+
+    public View couponListCard(JSONObject block, FollowupListener listener) {
+        LinearLayout card = (LinearLayout) couponListCard(serviceItems(block, "coupons"), listener);
+        if (block != null && !block.optString("message").isEmpty()) card.addView(muted(block.optString("message")));
+        return card;
     }
 
     public View couponListCard(JSONArray coupons) {
+        return couponListCard(coupons, null);
+    }
+
+    public View couponListCard(JSONArray coupons, FollowupListener listener) {
         LinearLayout card = panel();
         card.addView(strong("优惠券"));
         if (coupons == null || coupons.length() == 0) {
@@ -191,6 +201,13 @@ public class AgentMessageRenderer {
             JSONObject coupon = coupons.optJSONObject(i);
             if (coupon != null) {
                 card.addView(muted(coupon.optString("name", "优惠券") + " · 满 " + coupon.optString("threshold_amount", "0") + " 减 " + coupon.optString("discount_amount", "0")));
+                if (coupon.optBoolean("claimable", false)) {
+                    card.addView(muted("领取后预计再省 ¥" + coupon.optString("additional_saving", "0")));
+                    TextView claim = strong("领取这张券");
+                    String couponId = coupon.optString("coupon_id", "");
+                    claim.setOnClickListener(v -> { if (listener != null && !couponId.isEmpty()) listener.onFollowupSelected("帮我领取优惠券 " + couponId); });
+                    card.addView(claim);
+                }
             }
         }
         return card;

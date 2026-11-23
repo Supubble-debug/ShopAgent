@@ -560,9 +560,10 @@ public class ProductListActivity extends BaseShopActivity {
                         }
                     }
                 }
-                api().addCartItem(item.optString("productId"), skuId, 1);
+                JSONObject addedCart = api().addCartItem(item.optString("productId"), skuId, 1);
                 runOnUiThread(() -> {
                     showToastLine("已加入购物车");
+                    showAddedCartSavings(addedCart);
                     if (cartFabHelper != null) {
                         cartFabHelper.refresh();
                     }

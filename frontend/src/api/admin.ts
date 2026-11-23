@@ -126,7 +126,10 @@ export type AgentPromptPublishRecord = {
   created_at: string;
 };
 
+export type GenerationSummary = { generation_status: string; fallback_used: boolean; fallback_reason?: string; issues?: {stage:string;code:string}[]; termination_reason?:string; protocol_complete:boolean; had_partial_output:boolean; answer_quality:string; delivery_status:string; canceled:boolean };
+
 export type AgentRun = {
+ generation: GenerationSummary | null;
   run_id: string;
   session_id: string;
   message_id: string;

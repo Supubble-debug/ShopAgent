@@ -2150,6 +2150,7 @@ public class ChatActivity extends BaseShopActivity {
     }
 
     private void sendMessage(String text, JSONArray attachments) {
+        if ("/retry".equals(text == null ? "" : text.trim())) { retryPendingMessage(); return; }
         if (ttsController != null) {
             ttsController.stop();
         }
@@ -2171,7 +2172,18 @@ public class ChatActivity extends BaseShopActivity {
         }
         streamController.start(api, chatStore, localSessionId, serverSessionId, messageText, attachments == null ? new JSONArray() : attachments, agentStreamListener());
         updateInputActionButtonState();
-        loadingAssistant = addLoadingBubble();
+        if (streamController.isStreaming()) loadingAssistant = addLoadingBubble();
+    }
+
+    private void retryPendingMessage() {
+        if (streamController.isStreaming()) { toastLine("请等待当前请求结束"); return; }
+        try {
+            JSONObject pending = chatStore.pendingOutgoingMessage(localSessionId);
+            if (pending == null) { toastLine("没有待恢复的消息"); return; }
+            loadingAssistant = addLoadingBubble();
+            streamController.start(api, chatStore, localSessionId, serverSessionId, pending.optString("content"), pending.optJSONArray("attachments"), agentStreamListener());
+            updateInputActionButtonState();
+        } catch (Exception error) { toastLine(error.getMessage()); }
     }
 
     private String attachmentSummary(JSONArray attachments) {
@@ -2195,6 +2207,10 @@ public class ChatActivity extends BaseShopActivity {
 
             @Override
             public void onStreamStarting(String ownerLocalSessionId, String ownerServerSessionId, String title) {
+                // Rebuild this answer from its durable journal; the old draft must
+                // be replaced before replay, including after Activity recreation.
+                chatStore.removeOutgoingDraft(streamController.activeClientMessageId());
+                rebuildStoredMessagesDuringStream();
                 prepareAgentStreamUi();
             }
 
@@ -2243,7 +2259,7 @@ public class ChatActivity extends BaseShopActivity {
         activeFollowups = new JSONArray();
         activeFollowupsView = null;
         activeRenderedProductIds.clear();
-        if (ttsController != null) {
+        if (ttsController != null && !restoringAnswerSnapshot) {
             ttsController.startAssistantStream();
         }
         removeLoadingBubbleIfNeeded();
@@ -2339,11 +2355,26 @@ public class ChatActivity extends BaseShopActivity {
             renderFollowups(activeFollowups, chatList);
             return;
         }
-        if ("message_end".equals(type)) {
-            finishStream(ownerLocalSessionId);
+        if ("snapshot".equals(type) || "message_end".equals(type)) {
+            JSONObject snapshot = event.optJSONObject("snapshot");
+            if (snapshot != null) replaceActiveAnswer(ownerLocalSessionId, snapshot);
+            String status = event.optString("run_status", "completed");
+            if ("snapshot".equals(type) && "running".equals(status)) return;
+            if ("canceled".equals(status)) finishCanceledStream();
+            else {
+                finishStream(ownerLocalSessionId, "failed".equals(status) ? "failed" : "completed");
+                if ("failed".equals(status)) {
+                    JSONObject generation = event.optJSONObject("generation");
+                    if (generation == null && snapshot != null) generation = snapshot.optJSONObject("generation");
+                    addChatSystemLine("执行已终止：" + (generation == null ? "生成失败" : generation.optString("termination_reason", "生成失败")));
+                }
+            }
             return;
         }
         if ("error".equals(type)) {
+            // Durable streams finish with an authoritative message_end. An error
+            // event alone must not discard the following final snapshot.
+            if (event.optLong("seq") > 0) return;
             if ("canceled".equals(event.optString("code"))) {
                 finishCanceledStream();
             } else if (isRiskControlError(event)) {
@@ -2351,6 +2382,59 @@ public class ChatActivity extends BaseShopActivity {
             } else {
                 failStream(event.optString("message", "生成失败"));
             }
+        }
+    }
+
+    private boolean restoringAnswerSnapshot;
+    private boolean rebuildingStreamHistory;
+
+    private void rebuildStoredMessagesDuringStream() {
+        rebuildingStreamHistory = true;
+        try {
+            chatList.removeAllViews();
+            renderStoredMessagesIfAny();
+        } finally {
+            rebuildingStreamHistory = false;
+        }
+    }
+
+    private void replaceActiveAnswer(String ownerLocalSessionId, JSONObject snapshot) {
+        // Replace the current answer as a whole. Replaying it into the existing
+        // bubble would duplicate both text and product cards.
+        chatStore.removeOutgoingDraft(streamController.activeClientMessageId());
+        rebuildStoredMessagesDuringStream();
+        activeAssistant = null;
+        restoringAnswerSnapshot = true;
+        try {
+            prepareAgentStreamUi();
+            JSONArray segments = snapshot.optJSONArray("segments");
+            boolean renderedContent = false;
+            if (segments != null) for (int i = 0; i < segments.length(); i++) {
+                JSONObject segment = segments.optJSONObject(i);
+                if (segment == null) continue;
+                JSONObject replay = new JSONObject();
+                String type = segment.optString("type");
+                if ("text".equals(type)) {
+                    replay.put("type", "text_delta"); replay.put("delta", segment.optString("text")); renderedContent = true;
+                } else if ("block".equals(type)) {
+                    replay.put("type", "block_delta"); replay.put("block", segment.optJSONObject("block")); renderedContent = true;
+                } else if ("thinking".equals(type)) {
+                    replay.put("type", "thinking_delta"); replay.put("step", segment.optJSONObject("thought"));
+                } else continue;
+                handleSse(ownerLocalSessionId, replay);
+            }
+            if (!renderedContent) {
+                appendAssistant(snapshot.optString("content"));
+                JSONArray blocks = snapshot.optJSONArray("blocks");
+                if (blocks != null) for (int i = 0; i < blocks.length(); i++) {
+                    JSONObject replay = new JSONObject(); replay.put("type", "block_delta"); replay.put("block", blocks.optJSONObject(i)); handleSse(ownerLocalSessionId, replay);
+                }
+            }
+            JSONObject followups = new JSONObject(); followups.put("type", "followups"); followups.put("questions", snapshot.optJSONArray("followups")); handleSse(ownerLocalSessionId, followups);
+        } catch (org.json.JSONException error) {
+            throw new IllegalStateException("回答快照恢复失败", error);
+        } finally {
+            restoringAnswerSnapshot = false;
         }
     }
 
@@ -2431,7 +2515,7 @@ public class ChatActivity extends BaseShopActivity {
         }
         activeAssistantMarkdown.append(delta);
         activeAssistantFullMarkdown.append(delta);
-        if (ttsController != null) {
+        if (ttsController != null && !restoringAnswerSnapshot) {
             ttsController.appendAssistantMarkdownDelta(delta);
         }
         int tableStart = findMarkdownTableStart(activeAssistantMarkdown.toString());
@@ -2628,6 +2712,10 @@ public class ChatActivity extends BaseShopActivity {
     }
 
     private void finishStream(String ownerLocalSessionId) {
+        finishStream(ownerLocalSessionId, "completed");
+    }
+
+    private void finishStream(String ownerLocalSessionId, String status) {
         boolean hadUnclosedForm = activeAssistantFormMode;
         flushPendingAssistantForm(true);
         flushActiveTextSegment(!hadUnclosedForm);
@@ -2640,7 +2728,7 @@ public class ChatActivity extends BaseShopActivity {
         }
         bindFinishedAssistantCopy(markdown);
         renderItemRefs(rendered.itemIds, chatList);
-        saveAssistantTurnForActiveStream(ownerLocalSessionId, visibleMarkdown, activeAssistantBlocks.toString(), activeFollowups.toString(), activeAssistantSegments.toString(), "completed");
+        saveAssistantTurnForActiveStream(ownerLocalSessionId, visibleMarkdown, activeAssistantBlocks.toString(), activeFollowups.toString(), activeAssistantSegments.toString(), status);
         enqueueSessionSync(ownerLocalSessionId, streamController.activeServerSessionId(), streamController.activeTitle(), visibleMarkdown);
         if (ttsController != null && ownerLocalSessionId.equals(localSessionId)) {
             ttsController.finishAssistantStream();
@@ -2691,6 +2779,9 @@ public class ChatActivity extends BaseShopActivity {
         activeThinking = null;
         streamController.reset();
         updateInputActionButtonState();
+        Button recover = secondaryButton("恢复原消息（沿用编号）");
+        recover.setOnClickListener(v -> retryPendingMessage());
+        chatList.addView(recover);
     }
 
     private void stopActiveStream() {
@@ -2766,7 +2857,7 @@ public class ChatActivity extends BaseShopActivity {
     }
 
     private String activeAssistantDraftMessageId() {
-        String requestId = streamController.activeRequestId();
+        String requestId = streamController.activeClientMessageId();
         return requestId.isEmpty() ? "" : "assistant_draft_" + requestId;
     }
 
@@ -2819,7 +2910,7 @@ public class ChatActivity extends BaseShopActivity {
             return;
         }
         persistActiveAssistantDraft("partial");
-        streamController.requestStop(api);
+        streamController.cancelActiveCall();
         streamController.reset();
         activeAssistantMarkdown = null;
         activeAssistantFullMarkdown = null;
@@ -3870,7 +3961,7 @@ public class ChatActivity extends BaseShopActivity {
             return;
         }
         if ("coupon_list".equals(type)) {
-            parent.addView(messageRenderer.couponListCard(block));
+            parent.addView(messageRenderer.couponListCard(block, this::fillInputFromFollowup));
             scrollBottom();
             return;
         }
@@ -4143,7 +4234,7 @@ public class ChatActivity extends BaseShopActivity {
             return;
         }
         if ("coupon_list".equals(type)) {
-            context.parent.addView(messageRenderer.couponListCard(block));
+            context.parent.addView(messageRenderer.couponListCard(block, this::fillInputFromFollowup));
             return;
         }
         if ("review_summary".equals(type)) {
@@ -4309,7 +4400,7 @@ public class ChatActivity extends BaseShopActivity {
         if (questions == null || questions.length() == 0 || parent == null) {
             return;
         }
-        if (streamController.isStreaming() && activeFollowupsView != null && activeFollowupsView.getParent() == parent) {
+        if (!rebuildingStreamHistory && streamController.isStreaming() && activeFollowupsView != null && activeFollowupsView.getParent() == parent) {
             parent.removeView(activeFollowupsView);
         }
         View wrap = messageRenderer.followupsView(questions, this::fillInputFromFollowup);
@@ -4317,7 +4408,7 @@ public class ChatActivity extends BaseShopActivity {
             return;
         }
         parent.addView(wrap, new LinearLayout.LayoutParams(-1, -2));
-        if (streamController.isStreaming()) {
+        if (!rebuildingStreamHistory && streamController.isStreaming()) {
             activeFollowupsView = wrap;
         }
         scrollBottom();
@@ -4476,9 +4567,10 @@ public class ChatActivity extends BaseShopActivity {
                         }
                     }
                 }
-                api.addCartItem(item.optString("productId"), skuId, 1);
+                JSONObject addedCart = api.addCartItem(item.optString("productId"), skuId, 1);
                 runOnUiThread(() -> {
                     toastLine("已加入购物车");
+                    showAddedCartSavings(addedCart);
                     if (sourceButton != null) {
                         sourceButton.setEnabled(true);
                         sourceButton.setAlpha(1f);
@@ -5626,6 +5718,11 @@ public class ChatActivity extends BaseShopActivity {
     @Override
     protected void onDestroy() {
         unbindKeyboardVisibilityListener();
+        // A recreated Activity must own a new subscription. Invalidate callbacks
+        // from this Activity without canceling the durable server execution.
+        if (streamController != null) {
+            streamController.reset();
+        }
         if (ttsController != null) {
             ttsController.destroy();
         }

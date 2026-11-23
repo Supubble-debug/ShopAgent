@@ -1,8 +1,12 @@
-import type { ProductDetail } from '../types/product';
+import type { ProductAttribute, ProductDetail } from '../types/product';
 import type { Order } from '../types/order';
 import { requestJSON } from './http';
 
 export type MerchantProductInput = {
+  attributes?: ProductAttribute[];
+  suitable_for?: string[];
+  not_suitable_for?: string[];
+  document_ids?: string[];
   name: string;
   brand: string;
   category_id: string;
@@ -19,6 +23,8 @@ export type MerchantProductInput = {
 };
 
 export type KnowledgeDocument = {
+ product_id?: string; product_name?: string; product_status?: string; content?: string; content_hash?: string;
+ chunks?: { chunkId: string; chunk_index: number; content: string; content_origin?: string }[];
   document_id: string;
   merchant_id: string;
   title: string;
@@ -73,15 +79,13 @@ export async function updateMerchantOrderStatus(token: string, orderId: string, 
 }
 
 export async function listMerchantDocuments(token: string): Promise<KnowledgeDocument[]> {
-  const data = await requestJSON<{ items: KnowledgeDocument[] }>('/merchant/documents', {
-    headers: authHeaders(token)
-  });
-  return data.items;
+  const items: KnowledgeDocument[]=[];
+  for(let page=1;;page++) {const data=await requestJSON<PagedResponse<KnowledgeDocument>>(`/merchant/documents?page=${page}&page_size=100`,{headers:authHeaders(token)});items.push(...data.items);if(page*data.page_size>=data.total)break;}return items;
 }
 
 export async function uploadMerchantDocument(
   token: string,
-  input: { title: string; doc_type: string; content: string }
+  input: { title: string; doc_type: string; content: string; product_id?: string }
 ): Promise<KnowledgeDocument> {
   return requestJSON<KnowledgeDocument>('/merchant/documents', {
     method: 'POST',
@@ -94,4 +98,14 @@ function authHeaders(token: string) {
   return {
     Authorization: `Bearer ${token}`
   };
+}
+
+export async function listMerchantProducts(token:string, keyword=''):Promise<ProductDetail[]> {
+ const data=await requestJSON<{items:ProductDetail[]}>(`/merchant/products?keyword=${encodeURIComponent(keyword)}`,{headers:authHeaders(token)});return data.items;
+}
+export async function getKnowledgeDocument(token:string,id:string,admin=false):Promise<KnowledgeDocument> {
+ return requestJSON(`/${admin?'admin':'merchant'}/documents/${encodeURIComponent(id)}`,{headers:authHeaders(token)});
+}
+export async function bindKnowledgeDocument(token:string,id:string,productId:string,expected:string):Promise<KnowledgeDocument> {
+ return requestJSON(`/merchant/documents/${encodeURIComponent(id)}/product`,{method:'PATCH',headers:authHeaders(token),body:JSON.stringify({product_id:productId,expected_product_id:expected})});
 }
