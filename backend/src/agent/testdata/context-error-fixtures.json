@@ -1,0 +1,16 @@
+{
+  "source": "https://help.aliyun.com/en/model-studio/error-code-start",
+  "checked_at": "2026-11-04",
+  "sample_kind": "synthetic_contract_examples_from_documented_error_forms_not_captured_provider_traffic",
+  "cases": [
+    {"name":"documented_input_range","status":400,"body":{"code":"InternalError.Algo.InvalidParameter","message":"Range of input length should be [1, 32768]"},"category":"input_context_exceeded"},
+    {"name":"documented_total_input","status":400,"body":{"error":{"code":"InvalidParameter","type":"invalid_request_error","message":"Total message token length exceed model limit (10000000 tokens)."}},"category":"input_context_exceeded"},
+    {"name":"output_parameter_range","status":400,"body":{"code":"InvalidParameter","message":"Range of max_tokens should be [1, 4096]"},"category":"http_error"},
+    {"name":"unrecognized_code_with_sensitive_message","status":400,"body":{"error":{"code":"sk-private-do-not-export","type":"password=private","message":"api_key=private password=secret"}},"category":"http_error"},
+    {"name":"ordinary_invalid_parameter","status":400,"body":{"code":"InvalidParameter","message":"Temperature should be in [0.0, 2.0)"},"category":"http_error"},
+    {"name":"empty_input_range_is_not_overflow","status":400,"empty_input":true,"body":{"code":"InvalidParameter","message":"Range of input length should be [1, 32768]"},"category":"http_error"},
+    {"name":"unknown_adapter","status":400,"unknown_adapter":true,"body":{"code":"InvalidParameter","message":"Range of input length should be [1, 32768]"},"category":"http_error"},
+    {"name":"auth_priority","status":401,"body":{"code":"InvalidParameter","message":"Range of input length should be [1, 32768]"},"category":"authentication"},
+    {"name":"rate_priority","status":429,"body":{"code":"InvalidParameter","message":"Range of input length should be [1, 32768]"},"category":"rate_limit"}
+  ]
+}

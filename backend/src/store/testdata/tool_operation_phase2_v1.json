@@ -1,0 +1,159 @@
+[
+  {
+    "canonical_json": "{\"product_id\":\"p_mouse_001\",\"sku_id\":\"\",\"quantity\":1}",
+    "intent_slot": "[\"p_mouse_001\",\"\"]",
+    "operation_id": "op_9c12e09059c7d6fc48ca6c0408f792a7",
+    "request": {
+      "Tool": "add_cart_item",
+      "ProductID": "p_mouse_001",
+      "SkuID": "",
+      "Quantity": 1,
+      "OrderID": "",
+      "Method": ""
+    },
+    "request_hash": "c69100327d6453842c469e204ee364923d3cb6dec5e730f0cbb3c56e9774a868",
+    "result_version": 1,
+    "snapshot": {
+      "cart": {
+        "items": [
+          {
+            "name": "Quiet Mouse S",
+            "price": "129.00",
+            "skuId": "sku_mouse_001",
+            "imageUrl": "https://images.unsplash.com/photo-1527814050087-3793815479db?auto=format\u0026fit=crop\u0026w=640\u0026q=80",
+            "quantity": 1,
+            "selected": true,
+            "productId": "p_mouse_001",
+            "cartItemId": "cart_1793675720908152000",
+            "merchantId": "m_001",
+            "stockStatus": "in_stock",
+            "merchantName": "小猪数码旗舰店"
+          }
+        ],
+        "summary": {
+          "payAmount": "129.00",
+          "totalAmount": "129.00",
+          "selectedCount": 1,
+          "discountAmount": "0.00"
+        }
+      },
+      "tool": "add_cart_item",
+      "version": 1
+    }
+  },
+  {
+    "canonical_json": "{}",
+    "intent_slot": "\"selected_cart\"",
+    "operation_id": "op_54488d76009ee13a07f10298950d9ba6",
+    "request": {
+      "Tool": "checkout",
+      "ProductID": "",
+      "SkuID": "",
+      "Quantity": 0,
+      "OrderID": "",
+      "Method": ""
+    },
+    "request_hash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "result_version": 1,
+    "snapshot": {
+      "tool": "checkout",
+      "orders": [
+        {
+          "items": [
+            {
+              "name": "Quiet Mouse S",
+              "price": "129.00",
+              "sku_id": "sku_mouse_001",
+              "quantity": 1,
+              "image_url": "https://images.unsplash.com/photo-1527814050087-3793815479db?auto=format\u0026fit=crop\u0026w=640\u0026q=80",
+              "product_id": "p_mouse_001",
+              "merchant_id": "m_001",
+              "merchant_name": "小猪数码旗舰店",
+              "order_item_id": "ord_item_1793675720911464000"
+            }
+          ],
+          "status": "pending_payment",
+          "paid_at": "0001-01-01T00:00:00Z",
+          "order_id": "ord_1793675720910681000",
+          "order_no": "NO202611031115201793675720910788000",
+          "closed_at": "0001-01-01T00:00:00Z",
+          "account_id": "acct_user_001",
+          "created_at": "2026-11-03T11:15:20.910695+08:00",
+          "pay_amount": "129.00",
+          "updated_at": "2026-11-03T11:15:20.910695+08:00",
+          "merchant_id": "m_001",
+          "completed_at": "0001-01-01T00:00:00Z",
+          "total_amount": "129.00",
+          "merchant_name": "小猪数码旗舰店",
+          "discount_amount": "0.00",
+          "payment_deadline_at": "2026-11-03T11:45:20.910695+08:00"
+        }
+      ],
+      "version": 1
+    }
+  },
+  {
+    "canonical_json": "{\"order_id\":\"ord_1793675720910681000\",\"method\":\"mock_balance\"}",
+    "intent_slot": "[\"ord_1793675720910681000\"]",
+    "operation_id": "op_6698b3340258afbe52676851f11a0877",
+    "request": {
+      "Tool": "pay_order",
+      "ProductID": "",
+      "SkuID": "",
+      "Quantity": 0,
+      "OrderID": "ord_1793675720910681000",
+      "Method": "mock_balance"
+    },
+    "request_hash": "59728a321766a49c2e04decac734bc516ecb890be8b7dced7f38d2fe764eef9f",
+    "result_version": 1,
+    "snapshot": {
+      "tool": "pay_order",
+      "orders": [
+        {
+          "items": [
+            {
+              "name": "Quiet Mouse S",
+              "price": "129.00",
+              "sku_id": "sku_mouse_001",
+              "quantity": 1,
+              "image_url": "https://images.unsplash.com/photo-1527814050087-3793815479db?auto=format\u0026fit=crop\u0026w=640\u0026q=80",
+              "product_id": "p_mouse_001",
+              "merchant_id": "m_001",
+              "merchant_name": "小猪数码旗舰店",
+              "order_item_id": "ord_item_1793675720911464000"
+            }
+          ],
+          "status": "pending_ship",
+          "paid_at": "2026-11-03T03:15:21Z",
+          "order_id": "ord_1793675720910681000",
+          "order_no": "NO202611031115201793675720910788000",
+          "closed_at": "0001-01-01T00:00:00Z",
+          "account_id": "acct_user_001",
+          "created_at": "2026-11-03T03:15:21Z",
+          "pay_amount": "129.00",
+          "updated_at": "2026-11-03T03:15:21Z",
+          "merchant_id": "m_001",
+          "completed_at": "0001-01-01T00:00:00Z",
+          "total_amount": "129.00",
+          "merchant_name": "小猪数码旗舰店",
+          "discount_amount": "0.00",
+          "payment_deadline_at": "2026-11-03T03:45:21Z"
+        }
+      ],
+      "payment": {
+        "amount": "129.00",
+        "method": "mock_balance",
+        "status": "success",
+        "paid_at": "2026-11-03T03:15:21Z",
+        "order_id": "ord_1793675720910681000",
+        "account_id": "acct_user_001",
+        "created_at": "2026-11-03T03:15:21Z",
+        "expires_at": "2026-11-03T03:45:21Z",
+        "payment_id": "pay_1793675720911194000",
+        "updated_at": "2026-11-03T03:15:21Z",
+        "transaction_no": "txn_1793675720913635000"
+      },
+      "version": 1
+    }
+  }
+]

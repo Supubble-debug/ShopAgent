@@ -1,0 +1,118 @@
+{
+  "calls": [
+    {
+      "limit": 80,
+      "query": "手机"
+    }
+  ],
+  "outcomes": [
+    {
+      "answer_events": null,
+      "answer_ids": null,
+      "answer_text": "固定模拟模型正文",
+      "blocks": [],
+      "cards": null,
+      "observation": {
+        "candidate_product_ids": [
+          "apple",
+          "huawei_low",
+          "huawei_high",
+          "over"
+        ],
+        "dropped_product_ids": [
+          "apple",
+          "huawei_low",
+          "huawei_high",
+          "over"
+        ],
+        "message": "本次召回中没有可确认当前标价不超过100.00元的商品；不能放宽预算或推荐超预算商品，也不证明全库无货。",
+        "ok": true,
+        "relevance_reason": "本次同品类候选均未通过明确价格边界",
+        "relevance_status": "no_match",
+        "result": {
+          "category_relevance": {
+            "dropped_product_ids": null,
+            "object": "",
+            "status": "taxonomy_unavailable",
+            "unknown_category_policy": "existing_relevance_path"
+          },
+          "constraint_execution": {
+            "all_requirements_verified": false,
+            "exclusion_rules": 0,
+            "exclusion_status": "source_validated_execution_reported_separately",
+            "exclusion_verification_scope": "intent_and_catalog_identity_or_literal_text_not_physical_properties",
+            "positive_hard_filter_capabilities": [
+              "price"
+            ],
+            "price_basis": "current_catalog_unit_price",
+            "price_filter_status": "applied_to_recall",
+            "price_filtered_count": 4,
+            "price_filtered_product_ids": [
+              "apple",
+              "huawei_low",
+              "huawei_high",
+              "over"
+            ],
+            "price_status": "strict",
+            "semantic_constraints": {},
+            "semantic_requirements_status": "ranking_only_not_satisfaction_verification",
+            "unverified_mandatory_requirements": []
+          },
+          "constraint_status": "validated",
+          "constraints": {},
+          "effective_excluded_product_ids": [],
+          "evidence_scope": "bounded_recommendation_recall",
+          "excluded_count": 0,
+          "excluded_product_ids": null,
+          "execution_status": "ok",
+          "hard_constraints": {
+            "filtered_count": 4,
+            "filtered_product_ids": [
+              "apple",
+              "huawei_low",
+              "huawei_high",
+              "over"
+            ],
+            "price": {
+              "max_cents": 10000,
+              "quote": "预算100元以内",
+              "source_message_id": "message"
+            },
+            "price_basis": "current_catalog_unit_price",
+            "scope": "bounded_recall_not_platform_absence",
+            "status": "applied_to_recall"
+          },
+          "items": [],
+          "named_selection_dropped_product_ids": [],
+          "negative": {},
+          "negative_applied": false,
+          "negative_sources": [],
+          "platform_absence_proven": false,
+          "purchase_preference_overrides": {},
+          "purpose": "recommendation",
+          "recall_count": 4,
+          "requested_negative": {},
+          "requirements": {
+            "active_requirements": {
+              "price_constraint": {
+                "max_cents": 10000,
+                "quote": "预算100元以内",
+                "source_message_id": "message"
+              },
+              "price_status": "strict",
+              "status": "current_price_no_match_history_not_evaluated"
+            },
+            "history_status": "not_provided",
+            "recall_query": "手机",
+            "requirements_text": "本轮用户原文：推荐手机，预算100元以内。\n召回关键词：手机\n以下结构化条件已经按有效用户来源核对；不得重新采用被更正或撤销的条件。\n候选必须通过的价格边界：当前标价不超过100.00元",
+            "source_message_id": "message",
+            "source_status": "trusted_current_message"
+          },
+          "result_kind": "hard_constraints_no_match",
+          "returned_count": 0
+        },
+        "tool": "search_products"
+      }
+    }
+  ]
+}

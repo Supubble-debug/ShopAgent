@@ -1,0 +1,30 @@
+{
+  "calls": [
+    {
+      "limit": 80,
+      "query": "货"
+    },
+    "inventory"
+  ],
+  "outcomes": [
+    {
+      "answer_events": null,
+      "answer_ids": null,
+      "answer_text": "固定模拟模型正文",
+      "blocks": [],
+      "cards": null,
+      "observation": {
+        "message": "商品查询失败，当前无法确认；不能把故障解释为没有商品",
+        "ok": false,
+        "result": {
+          "evidence_scope": "unavailable",
+          "execution_status": "error",
+          "platform_absence_proven": false,
+          "purpose": "existence",
+          "result_kind": "query_error"
+        },
+        "tool": "search_products"
+      }
+    }
+  ]
+}

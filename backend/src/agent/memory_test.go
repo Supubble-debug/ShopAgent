@@ -67,3 +67,25 @@ func TestMemoryRetrievalUserPromptLabelsTurnsAndProductOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryPromptsOmitGeneratedProductExclusionNotice(t *testing.T) {
+	r := NewRuntime(nil, configcenter.NewMemoryCenter(configcenter.DefaultConfigs("")), slog.Default(), RuntimeConfig{})
+	const original = "可以看看华为手机。"
+	const notice = "\n\n以下商品因您的选购条件未列入主推：\n- 苹果手机，标价 ¥4999.00（本次提出的“不要苹果”）\n如果想重新考虑其中一款，可以直接告诉我商品名称。"
+	records := []domain.ConversationRecord{{
+		RunID: "previous", MessageID: "previous-message", UserQuery: "推荐手机，不要苹果", FinalAnswer: original + notice,
+	}}
+	const followup = "再换几款手机看看"
+	for _, prompt := range []string{
+		r.memoryRetrievalUserPrompt(t.Context(), followup, records),
+		r.formatQueryWithMemory(followup, conversationMemory{HasRelevantMemory: true, Records: records}),
+	} {
+		if !strings.Contains(prompt, original) || !strings.Contains(prompt, records[0].UserQuery) ||
+			strings.Contains(prompt, excludedProductsNoticeHeading) || strings.Contains(prompt, "¥4999.00") {
+			t.Fatal(prompt)
+		}
+	}
+	if records[0].FinalAnswer != original+notice {
+		t.Fatal("original conversation record changed", records[0])
+	}
+}

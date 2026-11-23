@@ -1,0 +1,305 @@
+{
+  "calls": [
+    {
+      "limit": 80,
+      "query": "手机"
+    },
+    {
+      "model_path": "/api/v1/services/rerank/text-rerank/text-rerank",
+      "request": {
+        "input": {
+          "documents": [
+            "product_id: apple\nname: 苹果手机\nbrand: Apple 苹果\nprice: 2500\ncategory_id: \nmerchant: \nstock_status: in_stock\nmerchant_id: \nrisk_notes: \nsource: 商家商品字段自述；不是独立性能核验\ndetail_status: capability_unavailable_card_only",
+            "product_id: huawei_low\nname: 华为手机青春版\nbrand: Huawei 华为\nprice: 2800\ncategory_id: \nmerchant: \nstock_status: in_stock\nmerchant_id: \nrisk_notes: \nsource: 商家商品字段自述；不是独立性能核验\ndetail_status: capability_unavailable_card_only",
+            "product_id: huawei_high\nname: 华为手机旗舰版\nbrand: Huawei 华为\nprice: 4800\ncategory_id: \nmerchant: \nstock_status: in_stock\nmerchant_id: \nrisk_notes: \nsource: 商家商品字段自述；不是独立性能核验\ndetail_status: capability_unavailable_card_only"
+          ],
+          "query": "本轮用户原文：推荐手机，预算5000元以内。\n召回关键词：手机\n以下结构化条件已经按有效用户来源核对；不得重新采用被更正或撤销的条件。\n候选必须通过的价格边界：当前标价不超过5000.00元"
+        },
+        "model": "qwen3-vl-rerank",
+        "parameters": {
+          "instruct": "根据用户电商导购需求，对候选商品按直接相关性、品牌/品类/属性约束匹配度排序；明显违背用户需求的商品排到后面。",
+          "return_documents": false,
+          "top_n": 3
+        }
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "answer_events": null,
+      "answer_ids": [
+        "huawei_high",
+        "huawei_low"
+      ],
+      "answer_text": "固定模拟模型正文",
+      "blocks": [],
+      "cards": [
+        {
+          "brand": "Huawei 华为",
+          "categoryId": "",
+          "imageUrl": "",
+          "merchantId": "",
+          "merchantName": "",
+          "name": "华为手机旗舰版",
+          "price": "4800",
+          "productId": "huawei_high",
+          "recommendReason": "",
+          "riskNotes": null,
+          "sellingPoints": null,
+          "stockStatus": "in_stock",
+          "tags": null
+        },
+        {
+          "brand": "Huawei 华为",
+          "categoryId": "",
+          "imageUrl": "",
+          "merchantId": "",
+          "merchantName": "",
+          "name": "华为手机青春版",
+          "price": "2800",
+          "productId": "huawei_low",
+          "recommendReason": "",
+          "riskNotes": null,
+          "sellingPoints": null,
+          "stockStatus": "in_stock",
+          "tags": null
+        }
+      ],
+      "observation": {
+        "candidate_product_ids": [
+          "apple",
+          "huawei_low",
+          "huawei_high",
+          "over"
+        ],
+        "dropped_product_ids": [
+          "over"
+        ],
+        "message": "检索到 2 个相关商品；仅代表本次推荐候选范围，不证明全库不存在或平台不经营某品牌。",
+        "ok": true,
+        "product_ids": [
+          "huawei_high",
+          "huawei_low"
+        ],
+        "relevance_reason": "未启用词面保护或 query 缺少有效词面证据，保留原始检索结果",
+        "relevance_status": "ok",
+        "result": {
+          "category_relevance": {
+            "dropped_product_ids": null,
+            "object": "",
+            "status": "taxonomy_unavailable",
+            "unknown_category_policy": "existing_relevance_path"
+          },
+          "constraint_execution": {
+            "all_requirements_verified": false,
+            "exclusion_rules": 0,
+            "exclusion_status": "source_validated_execution_reported_separately",
+            "exclusion_verification_scope": "intent_and_catalog_identity_or_literal_text_not_physical_properties",
+            "positive_hard_filter_capabilities": [
+              "price"
+            ],
+            "price_basis": "current_catalog_unit_price",
+            "price_filter_status": "applied_to_recall",
+            "price_filtered_count": 1,
+            "price_filtered_product_ids": [
+              "over"
+            ],
+            "price_final_recheck": "completed",
+            "price_status": "strict",
+            "semantic_constraints": {},
+            "semantic_requirements_status": "ranking_only_not_satisfaction_verification",
+            "unverified_mandatory_requirements": []
+          },
+          "constraint_status": "validated",
+          "constraints": {},
+          "effective_excluded_product_ids": [],
+          "evidence_scope": "bounded_recommendation_recall",
+          "excluded_count": 0,
+          "excluded_product_ids": null,
+          "execution_status": "ok",
+          "hard_constraints": {
+            "filtered_count": 1,
+            "filtered_product_ids": [
+              "over"
+            ],
+            "price": {
+              "max_cents": 500000,
+              "quote": "预算5000元以内",
+              "source_message_id": "message"
+            },
+            "price_basis": "current_catalog_unit_price",
+            "scope": "bounded_recall_not_platform_absence",
+            "status": "applied_to_recall"
+          },
+          "items": [
+            {
+              "brand": "Huawei 华为",
+              "image_url": "",
+              "merchant_name": "",
+              "name": "华为手机旗舰版",
+              "price": "4800",
+              "product_id": "huawei_high",
+              "recommend_reason": "",
+              "risk_notes": null,
+              "selling_points": null,
+              "sku_id": "",
+              "stock_status": "in_stock"
+            },
+            {
+              "brand": "Huawei 华为",
+              "image_url": "",
+              "merchant_name": "",
+              "name": "华为手机青春版",
+              "price": "2800",
+              "product_id": "huawei_low",
+              "recommend_reason": "",
+              "risk_notes": null,
+              "selling_points": null,
+              "sku_id": "",
+              "stock_status": "in_stock"
+            }
+          ],
+          "named_selection_dropped_product_ids": [],
+          "negative": {},
+          "negative_applied": false,
+          "negative_sources": [],
+          "platform_absence_proven": false,
+          "purchase_preference_overrides": {},
+          "purpose": "recommendation",
+          "recall_count": 4,
+          "relevance_allowed_count": 2,
+          "relevance_dropped_count": 0,
+          "requested_negative": {},
+          "requirements": {
+            "active_requirements": {
+              "price_constraint": {
+                "max_cents": 500000,
+                "quote": "预算5000元以内",
+                "source_message_id": "message"
+              },
+              "price_status": "strict",
+              "status": "current_only"
+            },
+            "history_status": "not_provided",
+            "recall_query": "手机",
+            "requirements_text": "本轮用户原文：推荐手机，预算5000元以内。\n召回关键词：手机\n以下结构化条件已经按有效用户来源核对；不得重新采用被更正或撤销的条件。\n候选必须通过的价格边界：当前标价不超过5000.00元",
+            "source_message_id": "message",
+            "source_status": "trusted_current_message"
+          },
+          "rerank": {
+            "candidate_count_before_configured_cap": 3,
+            "constraint_execution": {
+              "all_requirements_verified": false,
+              "exclusion_rules": 0,
+              "exclusion_status": "source_validated_execution_reported_separately",
+              "exclusion_verification_scope": "intent_and_catalog_identity_or_literal_text_not_physical_properties",
+              "positive_hard_filter_capabilities": [
+                "price"
+              ],
+              "price_basis": "current_catalog_unit_price",
+              "price_filter_status": "applied_to_recall",
+              "price_filtered_count": 1,
+              "price_filtered_product_ids": [
+                "over"
+              ],
+              "price_final_recheck": "completed",
+              "price_status": "strict",
+              "semantic_constraints": {},
+              "semantic_requirements_status": "ranking_only_not_satisfaction_verification",
+              "unverified_mandatory_requirements": []
+            },
+            "enabled": true,
+            "error": "",
+            "fallback": false,
+            "input_budget_status": "estimated_within_limits",
+            "model": "qwen3-vl-rerank",
+            "model_call_attempted": true,
+            "model_call_succeeded": true,
+            "product_evidence": [
+              {
+                "detail_status": "capability_unavailable_card_only",
+                "document_bytes": 251,
+                "mode": "raw_fields",
+                "product_id": "apple",
+                "source_hash": "sha256:27c2673bcb276350fb9115fbc12954bb322c455d1682a5f19faaa997fd87a0a4"
+              },
+              {
+                "detail_status": "capability_unavailable_card_only",
+                "document_bytes": 266,
+                "mode": "raw_fields",
+                "product_id": "huawei_low",
+                "source_hash": "sha256:e5058029cb60aaa10ac3f58f69cc43756b9fe026d1a4e56d0404ef11e56efbae"
+              },
+              {
+                "detail_status": "capability_unavailable_card_only",
+                "document_bytes": 267,
+                "mode": "raw_fields",
+                "product_id": "huawei_high",
+                "source_hash": "sha256:9237d21ef582c0e8e4fe320761d9b107b7b46c51aabcc9321dfba14421e881d2"
+              }
+            ],
+            "provider": "dashscope",
+            "request_budget": {
+              "documents": 3,
+              "exact_tokenizer": false,
+              "fixed_instruction_and_margin_included": true,
+              "max_document_tokens_estimate": 413,
+              "method": "serialized_utf8_bytes_plus_25pct_and_framing",
+              "query_bytes": 257,
+              "query_tokens_estimate": 392,
+              "repeated_query_request_tokens_estimate": 3646,
+              "source_text_bytes": 1041,
+              "status": "estimated_within_limits"
+            },
+            "requirements": {
+              "active_requirements": {
+                "price_constraint": {
+                  "max_cents": 500000,
+                  "quote": "预算5000元以内",
+                  "source_message_id": "message"
+                },
+                "price_status": "strict",
+                "status": "current_only"
+              },
+              "history_status": "not_provided",
+              "recall_query": "手机",
+              "requirements_text": "本轮用户原文：推荐手机，预算5000元以内。\n召回关键词：手机\n以下结构化条件已经按有效用户来源核对；不得重新采用被更正或撤销的条件。\n候选必须通过的价格边界：当前标价不超过5000.00元",
+              "source_message_id": "message",
+              "source_status": "trusted_current_message"
+            },
+            "requirements_satisfied": "not_verified_by_transmission",
+            "scores": [
+              {
+                "product_id": "huawei_high",
+                "rank": 1,
+                "reasons": [
+                  "qwen3_vl_rerank"
+                ],
+                "score": 0.99
+              },
+              {
+                "product_id": "huawei_low",
+                "rank": 2,
+                "reasons": [
+                  "qwen3_vl_rerank"
+                ],
+                "score": 0.89
+              },
+              {
+                "product_id": "apple",
+                "rank": 3,
+                "reasons": [
+                  "qwen3_vl_rerank"
+                ],
+                "score": 0.79
+              }
+            ]
+          },
+          "result_kind": "recommendations",
+          "returned_count": 2
+        },
+        "tool": "search_products"
+      }
+    }
+  ]
+}

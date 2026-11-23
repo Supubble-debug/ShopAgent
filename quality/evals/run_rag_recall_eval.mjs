@@ -25,6 +25,12 @@ for (const item of cases) {
     query,
     query_type: item.query_type ?? 'unknown',
     recalled: response.items,
+    execution_status: response.execution_status,
+    evidence_status: response.evidence_status,
+    channels: response.channels,
+    evidence_budget: response.evidence_budget,
+    expected_evidence_texts: item.expected_evidence_texts ?? [],
+    missing_evidence_texts: (item.expected_evidence_texts ?? []).filter(text => !response.items.some(citation => (citation.content ?? '').includes(text))),
     expected_chunk_ids: expectedChunks,
     expected_product_ids: expectedProducts,
     chunk_rank: chunkRank,
@@ -54,11 +60,14 @@ const report = {
   mrr,
   min_hit_rate: minHitRate,
   by_query_type: groupStats(evaluated),
+  execution_errors: results.filter(item => item.execution_status === 'error').length,
+  degraded: results.filter(item => item.execution_status === 'degraded').length,
+  evidence_text_failures: results.filter(item => item.missing_evidence_texts.length > 0).length,
   results
 };
 const file = await writeJSONReport('rag_recall_eval', report);
 console.log(file);
-if (hitRate !== null && hitRate < minHitRate) process.exitCode = 1;
+if ((hitRate !== null && hitRate < minHitRate) || report.execution_errors > 0 || report.evidence_text_failures > 0) process.exitCode = 1;
 
 function firstRank(actual, expected) {
   if (!Array.isArray(expected) || expected.length === 0) return 0;

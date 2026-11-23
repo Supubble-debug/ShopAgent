@@ -90,7 +90,7 @@ func TestProductSearchRelevanceDropsStructuredNegativeBrand(t *testing.T) {
 
 func TestProductSearchRerankPrioritizesStructuredConstraints(t *testing.T) {
 	runtime := &Runtime{configs: configcenter.NewMemoryCenter(configcenter.DefaultConfigs(""))}
-	result := runtime.rerankProductsForSearch(context.Background(), "华为电脑 笔记本", []domain.ProductCard{
+	result := runtime.rerankProductsForSearch(context.Background(), productRerankInput{RecallQuery: "华为电脑 笔记本"}, []domain.ProductCard{
 		{
 			ProductID:     "p_huawei_tablet",
 			Name:          "华为 MatePad Pro 平板电脑",
