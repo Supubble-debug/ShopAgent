@@ -30,23 +30,6 @@ func rerankInputFixture(t *testing.T) (*Runtime, *readToolSpy, domain.AgentRun, 
 	r := NewRuntime(s, configcenter.NewMemoryCenter(nil), slog.New(slog.NewTextHandler(io.Discard, nil)), RuntimeConfig{Models: ModelConfig{APIKey: "offline", BaseURL: "http://model.invalid"}})
 	requests := &[]recordedProductRerank{}
 	r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
-		if strings.HasSuffix(req.URL.Path, "/chat/completions") {
-			var body struct {
-				Messages []ChatMessage `json:"messages"`
-			}
-			_ = json.NewDecoder(req.Body).Decode(&body)
-			if len(body.Messages) == 2 && body.Messages[0].Content == productRequirementsPrompt {
-				var input struct {
-					Current struct {
-						ID   string `json:"message_id"`
-						Text string `json:"content"`
-					} `json:"current"`
-				}
-				_ = json.Unmarshal([]byte(body.Messages[1].Content), &input)
-				projection, _ := json.Marshal(map[string]any{"status": "resolved", "task_anchor_message_id": input.Current.ID, "facts": []productRequirementFact{{MessageID: input.Current.ID, Field: "other", Quote: input.Current.Text}}})
-				return productProjectionResponse(string(projection)), nil
-			}
-		}
 		if !strings.HasSuffix(req.URL.Path, "/text-rerank") {
 			t.Fatalf("unexpected extra model call: %s", req.URL.Path)
 		}
@@ -55,7 +38,12 @@ func rerankInputFixture(t *testing.T) (*Runtime, *readToolSpy, domain.AgentRun, 
 			t.Fatal(err)
 		}
 		*requests = append(*requests, body)
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"output":{"results":[{"index":0,"relevance_score":0.95}]}}`))}, nil
+		results := make([]map[string]any, 0, len(body.Input.Documents))
+		for i := range body.Input.Documents {
+			results = append(results, map[string]any{"index": i, "relevance_score": 0.95})
+		}
+		raw, _ := json.Marshal(map[string]any{"output": map[string]any{"results": results}})
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
 	})
 	return r, s, domain.AgentRun{AccountID: "acct", SessionID: "session", RunID: "run", MessageID: "message"}, requests
 }
@@ -121,11 +109,11 @@ func TestProductRerankCorrectionsRetriesAndHistoryBoundary(t *testing.T) {
 	text := "预算改成800以内，厚底可以，只要轻"
 	ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: text}, history)
 	for _, query := range []string{"运动鞋 轻便", "运动鞋"} {
-		raw, _ := json.Marshal(map[string]any{"query": query, "llm_filter_enabled": false})
+		raw, _ := json.Marshal(map[string]any{"query": query, "max_price": 800, "llm_filter_enabled": false})
 		obs := rerankSearch(r, ctx, run, string(raw))
 		details := rerankDetails(t, obs)
 		requirements := details["requirements"].(map[string]any)
-		if requirements["history_status"] != "resolved_task_requirements" || requirements["source_status"] != "trusted_current_message" || s.searchQuery != query {
+		if requirements["history_status"] != "insufficient_task_scope" || requirements["source_status"] != "trusted_current_message" || s.searchQuery != query {
 			t.Fatal(details, s.searchQuery)
 		}
 	}
@@ -150,9 +138,9 @@ func TestProductRerankReactKeepsOriginalAcrossKeywordChanges(t *testing.T) {
 		steps++
 		switch steps {
 		case 1:
-			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"运动鞋 轻便","constraints":{"terms":["轻便","透气"]},"llm_filter_enabled":false}}`), nil
+			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"运动鞋 轻便","max_price":500,"constraints":{"terms":["轻便","透气"]},"llm_filter_enabled":false}}`), nil
 		case 2:
-			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"运动鞋","llm_filter_enabled":false}}`), nil
+			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"运动鞋","max_price":500,"llm_filter_enabled":false}}`), nil
 		default:
 			return readModelResponse("<final>已查询运动鞋候选，具体条件还需核对商品资料。</final>"), nil
 		}
@@ -284,24 +272,16 @@ func TestProductRerankLongOriginalAndTraceRedaction(t *testing.T) {
 		r, s, run, requests := rerankInputFixture(t)
 		text := strings.Repeat("通勤需求；", repetitions) + "厚底可以，但不要太重，预算800以内。api_key=private-test-key"
 		ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: text}, nil)
-		if repetitions == 3000 {
-			setReadConfig(t, r, "retrieval.product.rerank.extraction.enabled", "false")
-			obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","llm_filter_enabled":false}`)
-			if !obs.OK || obs.Result["clarification_required"] == true || len(obs.ProductIDs) != 1 {
-				t.Fatal(observationForModel(obs))
-			}
-			continue
-		}
-		details := rerankDetails(t, rerankSearch(r, ctx, run, `{"query":"运动鞋","llm_filter_enabled":false}`))
-		requirements := details["requirements"].(map[string]any)
-		if !strings.Contains(requirements["requirements_text"].(string), "预算800以内") {
-			t.Fatal("tail missing from diagnostics")
+		obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","max_price":800,"llm_filter_enabled":false}`)
+		details := rerankDetails(t, obs)
+		if len(obs.ProductIDs) != 1 {
+			t.Fatal(observationForModel(obs))
 		}
 		if repetitions == 100 {
 			if len(*requests) != 1 || !strings.Contains((*requests)[0].Input.Query, text) {
 				t.Fatal("full original not submitted")
 			}
-		} else if len(*requests) != 0 || details["input_budget_status"] != "estimated_limit_exceeded" || details["fallback"] != true || details["model_call_succeeded"] != false {
+		} else if len(*requests) != 0 || details["input_budget_status"] != "estimated_limit_exceeded" || details["fallback"] != true || details["model_call_attempted"] != false {
 			t.Fatal(details, len(*requests))
 		}
 		if len(s.traces) == 0 {

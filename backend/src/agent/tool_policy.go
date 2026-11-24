@@ -55,12 +55,12 @@ func (r *Runtime) toolFocusPrompt(ctx context.Context, plan runPlan) string {
 	if containsString(policy.Tools, toolSearchProducts) {
 		lines = append(lines,
 			"商品推荐、商品对比和推荐价格使用 search_products；用户明确指定资料查证时可直接 search_knowledge。",
-			"结合多轮原始用户消息，只把当前仍生效的明确排除放入 negative。取消或改口后省略该项；软偏好结合对话用于比较。命中排除条件的具体商品由服务端在回答末尾统一说明，无需在正文重复列举。预算只对明确的单品人民币价格边界做硬过滤；整套预算按组合与实际标价说明。空结果可自然说明本次检索未匹配。",
+			"结合多轮原始用户消息，只把当前仍生效的明确排除放入 negative。取消或改口后省略该项；软偏好结合对话用于比较。命中排除条件的具体商品由服务端在回答末尾统一说明，无需在正文重复列举。单品预算的明确边界通过 min_price / max_price 硬过滤；整套预算按组合与实际标价说明。",
 			"调用 search_products 时，query 优先使用品牌/产品线/核心品类/明确型号，保持短而稳定；写代码、做演示、办公、通勤、送礼等使用场景不要塞进首次检索 query。",
 		)
 		if managesRecommendationSearch(plan) {
 			lines = append(lines,
-				"普通品类推荐的首搜和补搜都用用户范围内有依据的检索词。预算和排除来自用户条件，query 里可省去价格短语，保留明确型号、尺码等有效检索条件。候选足够时直接推荐并给出有商品事实支持的理由。正常查空、候选偏少或品类单一时，可在本轮上限内换一个同范围的词。",
+				"普通品类推荐的首搜和补搜都用用户范围内有依据的检索词。价格边界和排除分别使用对应参数，query 保留明确型号、尺码等有效检索条件。候选足够时直接推荐并给出有商品事实支持的理由。正常查空、候选偏少或品类单一时，可在本轮上限内换一个同范围的词。",
 				"根据 recommendation_search.executed_query、execution_status 和 returned_catalog_categories 说明实际搜索及返回品类。品类覆盖只描述本轮候选，不能推断未查品类无货或已经搜遍。宽泛需求只覆盖一部分时，可先给合适候选，再问是否想看其他品类；用户已指定清楚的品类时，无需再次追问品类。",
 				"execution_status=error 是查询失败，degraded 是部分渠道不可用，not_executed 表示这次未执行。查询故障不能按正常查空处理。有前次查到的合适商品时继续给出有据的推荐，服务端会附上查询故障提示。",
 			)
@@ -294,7 +294,7 @@ func toolDescriptions() map[string]string {
 	descriptions := map[string]string{
 		toolPlanCartUpdates: `分配/恢复本 Run 不可变购物车动作计划，只允许服务端从持久化用户消息核验的单目标明确数量/选中更新或明确连续数量修改。参数 {"cart_item_id":"ID","mode":"merged"}，mode 可选 merged（新计划默认，优先合并可合并更新）/sequential（独立动作按依赖顺序）；省略 mode 时若已有计划则原样恢复。拒绝 null、未知/重复字段。返回服务端 action_ref，执行时放 tool_call 顶层，禁止放 arguments。请求不明确须 final 请求澄清，不得伪造引用或新计划。`,
 
-		toolSearchProducts:    `搜索当前商品库，用于查找可推荐商品、价格、卖点和风险；只允许推荐 relevance_status=ok 的商品。参数 {"query":"正向商品关键词，2-4个词，不要包含否定词","limit":5,"constraints":{"brands":[],"terms":[],"categories":[]},"negative":{"brands":[],"terms":[],"categories":[],"features":[]}}。用户说“不要/不买/排除/非 某品牌或属性”时，query 只放正向需求，把被排除项放到 negative。`,
+		toolSearchProducts:    `搜索当前商品库，用于查找可推荐商品、价格、卖点和风险；只允许推荐 relevance_status=ok 的商品。参数 {"query":"正向商品关键词，2-4个词，不要包含否定词","limit":5,"constraints":{"brands":[],"terms":[],"categories":[]},"negative":{"brands":[],"terms":[],"categories":[],"features":[]}}。用户说“不要/不买/排除/非 某品牌或属性”时，query 只放正向需求，把被排除项放到 negative。明确的单品价格边界使用可选 min_price / max_price（元）。`,
 		toolCheckProductStock: `只读核对商品、型号或品牌库存。参数 {"targets":["MacBook Pro"]}；只在用户明确限定价格时可加 min_price_cents/max_price_cents（人民币分）。`,
 		toolSearchImage:       `按图片向量检索相似商品，用于拍照找货、图片找同款、识图搜商品。参数 {"file_id":"上传文件ID，可为空","object_key":"MinIO对象key，可为空","image_url":"外部 http(s) 图片URL，可为空","limit":5}；如果本轮用户已上传图片，优先只传 {"limit":5}，或传 file_id；合法 API 文件 URL 可兼容归一化为 file_id。`,
 		toolSearchKnowledge:   `搜索知识库资料，用于查找选购依据、场景清单、平台规则、材料解释和售后边界。参数 {"query":"需要查证的问题","limit":3,"product_id":"可选的明确商品ID","document_title":"可选的准确文档标题","document_id":"可选的已确认文档ID"}。指定文档标题先定位，唯一匹配才查询其片段；歧义需用户澄清、未找到不回退全库。query可为空，但必须提供可靠商品或文档范围，按既有TopK和预算读取该范围部分证据；非空query做关键词搜索。同一可靠范围内关键词正常零命中时，工具会补读一次有限片段，retrieval_attempts保留两次实际查询，不放宽来源。关键词零命中不代表资料不存在，补读片段也不代表事实充分或已读全文。与product_id同时给出取交集。传 product_id 时仅查询该商品明确关联的资料，未绑定资料不属于该范围；不传时保留独立资料查询。`,
@@ -326,7 +326,7 @@ func toolDescriptions() map[string]string {
 	descriptions[toolClaimCoupon] += ` 新用户消息/Run 可再次提出领取，仍须遵守库存及 per_user_limit；不同Run不按相同参数永久去重。`
 	descriptions[toolCreateReview] += ` 新操作仍遵守订单项唯一约束，不能把另一操作已有的评价当成本次成功。`
 	readContracts := map[string]string{
-		toolSearchProducts:    `query必填非空字符串，最多1024字符；limit整数1..10，仅缺失默认5。constraints 接受 brands/terms/categories 数组；negative 另接受 features。每类最多20项，元素非空字符串，品牌最多64字符，词、类目和特征最多128字符；空对象、空数组有效。rerank_model_enabled/llm_filter_enabled可选boolean，false有效，缺失沿用配置。`,
+		toolSearchProducts:    `query必填非空字符串，最多1024字符；limit整数1..10，仅缺失默认5。constraints 接受 brands/terms/categories 数组；negative 另接受 features。每类最多20项，元素非空字符串，品牌最多64字符，词、类目和特征最多128字符；空对象、空数组有效。min_price / max_price 可选，接受能精确换算为整数分的非负 JSON 数字，下限不能超过上限。rerank_model_enabled/llm_filter_enabled可选boolean，false有效，缺失沿用配置。`,
 		toolCheckProductStock: `targets必填，1..4 个非空字符串，每项最多128字、8个词。min_price_cents/max_price_cents是可选的非负整数，价格下限不能超过上限。`,
 		toolSearchImage:       `limit整数1..10，仅缺失默认5。file_id/object_key/image_url可选字符串，最多64/512/2048字符，允许空字符串。URL只接受带host的http(s)或合法API文件路径；归一化后file_id优先于object_key，后者优先于外部URL。全部显式字段通过校验且来源为空后才使用图片附件；不能用附件掩盖非法字段。可省略arguments或用{}走附件回退。`,
 		toolSearchKnowledge:   `query可缺失或为空，最多1024字符；document_title最多256字符；document_id/product_id最多64字符，允许空字符串。query和三种范围至少一个非空；limit整数1..8，仅缺失默认3。必须提供arguments对象，可信标题覆盖前也先校验原始参数，不会洗掉重复字段或类型错误。`,

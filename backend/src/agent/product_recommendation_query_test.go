@@ -93,12 +93,8 @@ func TestProductRecommendationQueries(t *testing.T) {
 			modelAnswer: "这款轻便跑步鞋标价199元。", wantText: "这款轻便跑步鞋标价199元。",
 		},
 		{
-			name: "clean_explicit_price", text: "推荐500元以内的鞋",
-			submitted: []string{"500元以内的鞋"}, wantQueries: []string{"鞋"}, wantIDs: []string{"running"},
-		},
-		{
-			name: "tool_price_cannot_relax_budget_or_erase_other_numbers", text: "推荐500元以内的鞋",
-			submitted: []string{"800元以内的" + numericQuery}, wantQueries: []string{numericQuery}, wantIDs: []string{"running"},
+			name: "price_parameter_keeps_other_numbers_in_query", text: "推荐500元以内的鞋",
+			submitted: []string{numericQuery}, wantQueries: []string{numericQuery}, wantIDs: []string{"running"},
 		},
 		{
 			name: "reject_backpack_without_falling_back_to_shoes", text: "推荐500元以内的鞋",
@@ -146,7 +142,7 @@ func TestProductRecommendationQueries(t *testing.T) {
 		},
 		{
 			name: "same_actual_query_is_not_repeated", text: "推荐500元以内的鞋",
-			submitted: []string{"鞋", "500元以内的鞋"}, wantQueries: []string{"鞋"}, wantIDs: []string{"running"}, wantReason: "query_already_executed",
+			submitted: []string{"鞋", "鞋"}, wantQueries: []string{"鞋"}, wantIDs: []string{"running"}, wantReason: "query_already_executed",
 		},
 		{
 			name: "partial_results_cannot_claim_unsearched_stock", text: "推荐500元以内的衣服",
@@ -163,19 +159,12 @@ func TestProductRecommendationQueries(t *testing.T) {
 				history = []domain.ConversationRecord{{RunID: "old-run", MessageID: "old", UserQuery: "推荐800元以内的衣服"}}
 			}
 			ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: tc.text}, history)
-			steps, selections := 0, 0
+			steps := 0
 			rejectionSeen := false
 			r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 				var body struct{ Messages []ChatMessage }
 				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 					t.Fatal(err)
-				}
-				if body.Messages[0].Content == productRequirementsPrompt {
-					selections++
-					if !tc.withHistory || !strings.Contains(body.Messages[1].Content, `"recall_query":"衣服"`) {
-						t.Fatal("requirement selection changed shopping object", body.Messages[1])
-					}
-					return productProjectionResponse(`{"status":"resolved","task_anchor_message_id":"old","facts":[{"source_message_id":"old","field":"budget","quote":"800元以内"}]}`), nil
 				}
 				steps++
 				if tc.wantReason != "" && steps > 1 {
@@ -190,11 +179,17 @@ func TestProductRecommendationQueries(t *testing.T) {
 					}
 				}
 				if steps <= len(tc.submitted) {
-					negative := ""
-					if tc.withHistory {
-						negative = `,"negative":{"brands":["Nike"]}`
+					extra := ""
+					if strings.Contains(tc.text, "500元以内") {
+						extra = `,"max_price":500`
 					}
-					return readModelResponse(fmt.Sprintf(`{"type":"tool_call","tool":"search_products","arguments":{"query":%q,"rerank_model_enabled":false,"llm_filter_enabled":false%s}}`, tc.submitted[steps-1], negative)), nil
+					if tc.wantReason == "query_already_executed" && steps == 2 {
+						extra += `,"limit":3`
+					}
+					if tc.withHistory {
+						extra += `,"negative":{"brands":["Nike"]}`
+					}
+					return readModelResponse(fmt.Sprintf(`{"type":"tool_call","tool":"search_products","arguments":{"query":%q,"rerank_model_enabled":false,"llm_filter_enabled":false%s}}`, tc.submitted[steps-1], extra)), nil
 				}
 				last := body.Messages[len(body.Messages)-1].Content
 				if tc.checkPartial {
@@ -234,8 +229,8 @@ func TestProductRecommendationQueries(t *testing.T) {
 				t.Fatalf("queries=%v ids=%v steps=%d answer=%q err=%v", recall.queries, result.ProductIDs, steps, result.LastText, err)
 			}
 			if tc.withHistory {
-				if selections != 1 || !slices.Equal(result.Observations[1].DroppedProductIDs, []string{"excluded-brand", "wrong-category", "over-budget"}) {
-					t.Fatalf("selection calls=%d result=%s", selections, observationForModel(result.Observations[1]))
+				if !slices.Equal(result.Observations[1].DroppedProductIDs, []string{"excluded-brand", "wrong-category", "over-budget"}) {
+					t.Fatal(observationForModel(result.Observations[1]))
 				}
 			}
 			foundReason := tc.wantReason == ""

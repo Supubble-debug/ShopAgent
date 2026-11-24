@@ -1,9 +1,8 @@
 package agent
 
 import (
-	"context"
 	"encoding/json"
-	"io"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,407 +11,97 @@ import (
 	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
 )
 
-type budgetStreamStore struct{ *preferenceStreamStore }
-
-func (s budgetStreamStore) ProductCategoryTreeForRelevance(ctx context.Context) []domain.Category {
-	return (&categoryReadToolSpy{}).ProductCategoryTreeForRelevance(ctx)
-}
-
-func TestProductBudgetContinuationStream(t *testing.T) {
+func TestReActModelControlsProductBudgetAcrossTurns(t *testing.T) {
 	r, spy, run, _ := preferenceFixture(t, "")
-	s := budgetStreamStore{&preferenceStreamStore{preferenceTestStore: spy}}
-	r.replaceStoreForTest(s)
 	spy.products = []domain.ProductCard{
-		{ProductID: "within", Name: "通勤运动鞋", CategoryID: "running", Price: "1000.00"},
-		{ProductID: "expensive", Name: "通勤运动鞋", CategoryID: "running", Price: "1000.01"},
-		{ProductID: "excluded", Name: "Nike通勤运动鞋", Brand: "Nike", CategoryID: "running", Price: "899.00"},
+		{ProductID: "p_low", Name: "通勤运动鞋", Price: "500.00"},
+		{ProductID: "p_mid", Name: "通勤运动鞋轻量版", Price: "999.50"},
+		{ProductID: "p_high", Name: "通勤运动鞋加厚版", Price: "999.51"},
 	}
-	for _, name := range []string{"agent.followups_enabled", "memory.summary_enabled"} {
-		_, _ = r.configs.Upsert(t.Context(), domain.AppConfigInput{ConfigKey: name, ConfigValue: "false"})
-	}
-	r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
-		var body struct {
-			Messages []ChatMessage
-			Stream   bool
-		}
-		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-			return nil, err
-		}
-		if body.Stream {
-			last := body.Messages[len(body.Messages)-1].Content
-			if !strings.HasPrefix(last, observationPrefix) {
-				if !strings.Contains(last, "要500元以内运动鞋，通勤穿，不要Nike") {
-					t.Error("main model did not receive raw shopping history", last)
-				}
-				return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"运动鞋","negative":{"brands":["Nike"]}}}`), nil
-			}
-			return readModelResponse("<final>这款适合通勤。<item>within</item><item>expensive</item><item>excluded</item></final>"), nil
-		}
-		if body.Messages[0].Content == productRequirementsPrompt {
-			return productProjectionResponse(`{"status":"resolved","task_anchor_message_id":"shoe","facts":[{"source_message_id":"shoe","field":"category","quote":"运动鞋"},{"source_message_id":"shoe","field":"scenario","quote":"通勤穿"},{"source_message_id":"m-current","field":"budget","quote":"改成1000元"}]}`), nil
-		}
-		return productProjectionResponse(`{"route":"guide","intent":"category_shop_complex","level":"P4","secondary_level":"P4C","has_relevant_memory":false}`), nil
-	})
-	s.history = []domain.ConversationRecord{{MessageID: "shoe", RunID: "shoe-run", UserQuery: "要500元以内运动鞋，通勤穿，不要Nike"}}
-	var final domain.SSEEvent
-	var shownIDs []string
-	if err := r.Stream(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, SessionID: run.SessionID, AccountID: run.AccountID, Content: "改成1000元"}, func(e domain.SSEEvent) error {
-		if e.Type == "content_delta" && e.Part != nil && e.Part.Type == "product_card" && e.Part.Product != nil {
-			shownIDs = append(shownIDs, e.Part.Product.ProductID)
-		}
-		if e.Type == "message_end" {
-			final = e
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if spy.searchQuery != "运动鞋" || !strings.Contains(final.Text, "这款适合通勤。") ||
-		!strings.Contains(final.Text, "品牌“Nike”") || strings.Contains(final.Text, "1000.01") ||
-		!slices.Equal(shownIDs, []string{"within"}) {
-		t.Fatal(spy.searchQuery, final.Text, shownIDs)
-	}
-	var toolTrace string
-	for _, tr := range spy.traces {
-		if tr.Stage == "tools" && tr.EventType == toolSearchProducts {
-			toolTrace = tr.MetadataJSON
-			break
-		}
-	}
-	if !strings.Contains(toolTrace, `"max_cents":100000`) || !strings.Contains(toolTrace, `"comparison_source_message_id":"shoe"`) ||
-		!strings.Contains(toolTrace, "通勤穿") || !strings.Contains(toolTrace, `"product_ids":["within"]`) {
-		t.Fatal("tool trace did not confirm grounded eligibility", toolTrace)
-	}
-}
-
-func TestProductBudgetMultiturnRecommendation(t *testing.T) {
-	r, s, run, _ := rerankInputFixture(t)
-	r.replaceStoreForTest(&categoryReadToolSpy{s})
-	s.products = nil
-	for _, price := range []string{"500.00", "899.00", "1000.00", "1000.01"} {
-		s.products = append(s.products, domain.ProductCard{ProductID: price, Name: "通勤运动鞋", CategoryID: "running", Price: price})
-	}
-	history := []domain.ConversationRecord{
-		{MessageID: "first", UserQuery: "要500元以内运动鞋，通勤穿"},
-		{MessageID: "edit", UserQuery: "改成1000元"},
-	}
-	for i, tc := range []struct {
-		name, current string
-		max           int64
-		results       []string
-	}{
-		{"initial", history[0].UserQuery, 50000, []string{"500.00"}},
-		{"edit", history[1].UserQuery, 100000, []string{"500.00", "899.00", "1000.00"}},
-		{"explicit_with_invalid_history", "推荐1000元以内运动鞋，通勤穿", 100000, []string{"500.00", "899.00", "1000.00"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
-				var body struct{ Messages []ChatMessage }
-				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-					t.Fatal(err)
-				}
-				if len(body.Messages) == 0 || body.Messages[0].Content != productRequirementsPrompt {
-					t.Fatal("unexpected model call", req.URL.Path)
-				}
-				facts := []productRequirementFact{
-					{MessageID: "first", Field: "category", Quote: "运动鞋"},
-					{MessageID: "first", Field: "scenario", Quote: "通勤穿"},
-					{MessageID: run.MessageID, Field: "budget", Quote: tc.current},
-				}
-				if i == 2 {
-					facts = append(facts, productRequirementFact{MessageID: "first", Field: "scenario", Quote: "并不存在的场景"})
-				}
-				result, _ := json.Marshal(productRequirementResolution{Status: "resolved", Anchor: "first", Facts: facts})
-				return productProjectionResponse(string(result)), nil
-			})
-			ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: tc.current}, history[:i])
-			obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","limit":10,"rerank_model_enabled":false,"llm_filter_enabled":false}`)
-			got := slices.Clone(obs.ProductIDs)
-			slices.Sort(got)
-			want := slices.Clone(tc.results)
-			slices.Sort(want)
-			constraints, _ := obs.Result["hard_constraints"].(map[string]any)
-			price, _ := constraints["price"].(*productPriceConstraint)
-			trace, _ := json.Marshal(obs.Result["requirements"])
-			if !slices.Equal(got, want) || price == nil || price.MaxCents == nil || *price.MaxCents != tc.max ||
-				!strings.Contains(string(trace), "通勤穿") || strings.Contains(string(trace), "并不存在") {
-				t.Fatal("result:", observationForModel(obs))
-			}
-		})
-	}
-}
-
-func TestProductBudgetTargetAndTaskFocus(t *testing.T) {
-	shoe := domain.ConversationRecord{MessageID: "shoe", UserQuery: "要500元以内运动鞋，通勤穿，不要Nike"}
-	ear := domain.ConversationRecord{MessageID: "ear", UserQuery: "推荐300元左右的耳机"}
-	parallel := domain.ConversationRecord{MessageID: "parallel", UserQuery: "鞋预算500元以内，耳机预算300元左右"}
-	for _, tc := range []struct {
-		name, change, anchor, prior string
-		history                     []domain.ConversationRecord
-		wantMax, wantTarget         int64
-	}{
-		{"last_task", "改成1000元", "ear", "300元左右", []domain.ConversationRecord{shoe, ear}, 0, 100000},
-		{"explicit_task", "鞋的预算改成1000元", "shoe", "500元以内", []domain.ConversationRecord{shoe, ear}, 100000, 0},
-		{"parallel_no_focus", "改成1000元", "", "", []domain.ConversationRecord{parallel}, 0, 0},
-		{"parallel_explicit", "鞋的预算改成1000元", "parallel", "鞋预算500元以内", []domain.ConversationRecord{parallel}, 100000, 0},
-		{"bare_then_edit", "改成1000元", "shoe", "500元以内", []domain.ConversationRecord{shoe, {MessageID: "bare", UserQuery: "800元"}}, 100000, 0},
-		{"explicit_new_comparison", "改成1000元左右", "shoe", "500元以内", []domain.ConversationRecord{shoe}, 0, 100000},
-		{"standalone_target", "1000元", "", "", nil, 0, 100000},
-		{"standalone_boundary", "1000元以内", "", "", nil, 100000, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			current := domain.UserMessage{MessageID: "edit", Content: tc.change}
-			sources := domain.ProductUserSources{Current: current, History: tc.history}
-			resolved := productRequirementResolution{Status: "ambiguous"}
-			switch {
-			case tc.anchor != "":
-				resolved = productRequirementResolution{Status: "resolved", Anchor: tc.anchor, Facts: []productRequirementFact{
-					{MessageID: tc.anchor, Field: "budget", Quote: tc.prior},
-					{MessageID: current.MessageID, Field: "budget", Quote: tc.change},
-				}}
-				if err := validateProductRequirements(&resolved, sources); err != nil {
-					t.Fatal(err, resolved)
-				}
-			case len(tc.history) == 0:
-				currentProductPriceForQuery(sources, "").apply(&resolved)
-			default:
-				if err := validateProductRequirements(&resolved, sources); err != nil {
-					t.Fatal(err, resolved)
-				}
-				if price := currentProductPriceForQuery(sources, "鞋"); price.bounds != nil || price.status != "unverified" {
-					t.Fatal("ambiguous current edit acquired an unsupported price", price)
-				}
-			}
-			switch {
-			case tc.wantMax > 0:
-				if resolved.Budget == nil || resolved.Budget.MaxCents == nil || *resolved.Budget.MaxCents != tc.wantMax || resolved.TargetCents != nil {
-					t.Fatal("wrong price boundary", resolved)
-				}
-			case tc.wantTarget > 0:
-				if resolved.Budget != nil || resolved.TargetCents == nil || *resolved.TargetCents != tc.wantTarget {
-					t.Fatal("wrong target price", resolved)
-				}
-			default:
-				if resolved.Budget != nil || resolved.TargetCents != nil {
-					t.Fatal("ambiguous price acquired a constraint", resolved)
-				}
-			}
-			products := []domain.ProductCard{{ProductID: "exact", Price: "1000.00"}, {ProductID: "over", Price: "1020.00"}}
-			got, _ := filterProductsByPrice(products, resolved.Budget)
-			want := []string{"exact", "over"}
-			if tc.wantMax > 0 {
-				want = []string{"exact"}
-			}
-			if !slices.Equal(productCardIDs(got), want) {
-				t.Fatal("wrong eligible prices", got)
-			}
-		})
-	}
-}
-
-func TestProductBudgetComparisonAndNonPriceNumbers(t *testing.T) {
-	for _, text := range []string{"最多1000元", "不能超过1000元", "1000 元以内"} {
-		price := parseProductPrice(text, "m")
-		if price.bounds == nil || price.bounds.MaxCents == nil || *price.bounds.MaxCents != 100000 {
-			t.Fatalf("%q: no explicit upper bound: %+v", text, price)
-		}
-	}
-	for _, text := range []string{"要 iPhone 16 Pro", "要2双运动鞋", "42码运动鞋", "单只不超过250克"} {
-		if price := parseProductPrice(text, "m"); price.status != "not_provided" {
-			t.Fatalf("%q: non-price number was interpreted as budget: %+v", text, price)
-		}
-	}
-}
-
-func TestProductBudgetInaccurateCurrentBudgetQuoteFallback(t *testing.T) {
-	newFixture := func(t *testing.T) (*Runtime, domain.AgentRun) {
-		t.Helper()
-		r, s, run, _ := rerankInputFixture(t)
-		r.replaceStoreForTest(&categoryReadToolSpy{s})
-		s.products = nil
-		for _, price := range []string{"500.00", "899.00", "1000.00", "1000.01"} {
-			s.products = append(s.products, domain.ProductCard{ProductID: price, Name: "通勤运动鞋", CategoryID: "running", Price: price})
-		}
-		return r, run
-	}
-	history := []domain.ConversationRecord{
-		{MessageID: "first", UserQuery: "要500元以内运动鞋，通勤穿，黑色"},
-		{MessageID: "edit", UserQuery: "改成1000元"},
-	}
-
-	t.Run("space_mismatch_in_current_budget_quote_uses_verbatim_cap", func(t *testing.T) {
-		r, run := newFixture(t)
-		r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
-			result, _ := json.Marshal(productRequirementResolution{
-				Status: "resolved",
-				Anchor: "first",
-				Facts: []productRequirementFact{
-					{MessageID: "first", Field: "category", Quote: "运动鞋"},
-					{MessageID: "first", Field: "scenario", Quote: "通勤穿"},
-					{MessageID: "first", Field: "budget", Quote: "500元以内"},
-					{MessageID: run.MessageID, Field: "budget", Quote: "1000 元以内"},
-				},
-			})
-			return productProjectionResponse(string(result)), nil
-		})
-		ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: "推荐1000元以内运动鞋，通勤穿"}, history)
-		obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","limit":10,"rerank_model_enabled":false,"llm_filter_enabled":false}`)
-		got := slices.Clone(obs.ProductIDs)
-		slices.Sort(got)
-		want := []string{"1000.00", "500.00", "899.00"}
-		constraints, _ := obs.Result["hard_constraints"].(map[string]any)
-		price, _ := constraints["price"].(*productPriceConstraint)
-		trace, _ := json.Marshal(obs.Result["requirements"])
-		if obs.Result["clarification_required"] == true || !slices.Equal(got, want) ||
-			price == nil || price.MaxCents == nil || *price.MaxCents != 100000 ||
-			!strings.Contains(string(trace), "通勤穿") || strings.Contains(string(trace), "1000 元以内") {
-			t.Fatal("unexpected result:", observationForModel(obs))
-		}
-	})
-
-	t.Run("selector_error_does_not_block_self_contained_current_budget", func(t *testing.T) {
-		r, run := newFixture(t)
-		r.llm.http.Transport = writeToolRoundTripper(func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("unavailable"))}, nil
-		})
-		ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: "推荐1000元以内运动鞋，通勤穿"}, history)
-		obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","limit":10,"rerank_model_enabled":false,"llm_filter_enabled":false}`)
-		got := slices.Clone(obs.ProductIDs)
-		slices.Sort(got)
-		want := []string{"1000.00", "500.00", "899.00"}
-		constraints, _ := obs.Result["hard_constraints"].(map[string]any)
-		price, _ := constraints["price"].(*productPriceConstraint)
-		if obs.Result["clarification_required"] == true || !slices.Equal(got, want) ||
-			price == nil || price.MaxCents == nil || *price.MaxCents != 100000 {
-			t.Fatal("unexpected result:", observationForModel(obs))
-		}
-	})
-
-	for _, tc := range []struct {
-		name    string
-		current string
-		facts   func(currentID string) []productRequirementFact
-	}{
-		{
-			name:    "amendment_with_bad_quote_continues",
-			current: "改成1000元",
-			facts: func(id string) []productRequirementFact {
-				return []productRequirementFact{
-					{MessageID: "first", Field: "category", Quote: "运动鞋"},
-					{MessageID: id, Field: "budget", Quote: "改成 1000 元"},
-				}
-			},
-		},
-		{
-			name:    "followup_with_bad_history_quote_continues",
-			current: "换一款，其他要求不变",
-			facts: func(string) []productRequirementFact {
-				return []productRequirementFact{
-					{MessageID: "first", Field: "budget", Quote: "500 元以内"},
-				}
-			},
-		},
-		{
-			name:    "non_budget_current_correction_bad_quote_continues",
-			current: "推荐1000元以内运动鞋，颜色改成白色",
-			facts: func(id string) []productRequirementFact {
-				return []productRequirementFact{
-					{MessageID: "first", Field: "color", Quote: "黑色"},
-					{MessageID: id, Field: "budget", Quote: "1000元以内"},
-					{MessageID: id, Field: "color", Quote: "颜色改成 白色"},
-				}
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r, run := newFixture(t)
-			r.llm.http.Transport = writeToolRoundTripper(func(*http.Request) (*http.Response, error) {
-				result, _ := json.Marshal(productRequirementResolution{
-					Status: "resolved",
-					Anchor: "first",
-					Facts:  tc.facts(run.MessageID),
-				})
-				return productProjectionResponse(string(result)), nil
-			})
-			ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: tc.current}, history[:1])
-			obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","limit":10,"rerank_model_enabled":false,"llm_filter_enabled":false}`)
-			if !obs.OK || obs.Result["clarification_required"] == true || len(obs.ProductIDs) == 0 {
-				t.Fatal("expected a usable search:", observationForModel(obs))
-			}
-		})
-	}
-}
-
-func TestProductOutfitBudgetEditKeepsEarlierRecallAfterInvalidQuote(t *testing.T) {
-	r, spy, run, _ := preferenceFixture(t, "")
-	store := budgetStreamStore{&preferenceStreamStore{preferenceTestStore: spy, history: []domain.ConversationRecord{
-		{MessageID: "outfit", RunID: "outfit-run", UserQuery: "预算1000，衣服+裤子+鞋子"},
-	}}}
+	store := &preferenceStreamStore{preferenceTestStore: spy}
 	r.replaceStoreForTest(store)
-	spy.recallSet = true
-	spy.products = []domain.ProductCard{
-		{ProductID: "shoe1", Name: "通勤运动鞋", CategoryID: "running", Price: "300.00"},
-		{ProductID: "shoe2", Name: "轻便运动鞋", CategoryID: "running", Price: "320.00"},
-		{ProductID: "shoe3", Name: "缓震运动鞋", CategoryID: "running", Price: "350.00"},
-		{ProductID: "shoe4", Name: "白色运动鞋", CategoryID: "running", Price: "380.00"},
-		{ProductID: "shoe5", Name: "黑色运动鞋", CategoryID: "running", Price: "420.00"},
-		{ProductID: "shirt", Name: "棉质上衣", Price: "299.00"},
+	for role, model := range map[string]string{
+		modelRoleMemoryRetrieval: "memory", modelRolePlannerRoute: "route", modelRolePlannerGuideIntent: "intent",
+		modelRoleNeedSummary: "need", modelRoleReactGuide: "answer",
+	} {
+		setReadConfig(t, r, "ai.model."+role, model)
 	}
-	for _, name := range []string{"agent.followups_enabled", "memory.summary_enabled"} {
-		_, _ = r.configs.Upsert(t.Context(), domain.AppConfigInput{ConfigKey: name, ConfigValue: "false"})
-	}
-	var steps, selections int
-	const answer = "预算调整为2000元后，可以先看这五双运动鞋和这件上衣。"
-	r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
-		var body struct {
-			Messages []ChatMessage
-			Stream   bool
-		}
-		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-			return nil, err
-		}
-		if body.Messages[0].Content == productRequirementsPrompt {
-			selections++
-			if selections == 1 {
-				return productProjectionResponse(`{"status":"resolved","task_anchor_message_id":"outfit","facts":[{"source_message_id":"outfit","field":"category","quote":"鞋子"}]}`), nil
+	setReadConfig(t, r, "agent.followups_enabled", "false")
+	setReadConfig(t, r, "memory.summary_enabled", "false")
+
+	const initial = "推荐运动鞋，预算500元以内"
+	const edit = "预算改成999.5元以内，继续看运动鞋"
+	for _, tc := range []struct {
+		id, text, prior, price string
+		wantCards              []string
+	}{
+		{"initial", initial, "", `,"max_price":500`, []string{"p_low"}},
+		{"inherited", "按原来的预算换一款", initial, `,"max_price":500`, []string{"p_low"}},
+		{"edited", edit, initial, `,"max_price":999.5`, []string{"p_low", "p_mid"}},
+		{"cleared", "取消预算限制，再推荐运动鞋", edit, "", []string{"p_low", "p_mid", "p_high"}},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			run.RunID, run.MessageID = tc.id, "m-"+tc.id
+			steps := 0
+			r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
+				var in struct {
+					Model    string        `json:"model"`
+					Messages []ChatMessage `json:"messages"`
+				}
+				if err := json.NewDecoder(req.Body).Decode(&in); err != nil {
+					return nil, err
+				}
+				switch in.Model {
+				case "memory":
+					if len(in.Messages) != 2 || strings.Contains(in.Messages[0].Content, "来源片段选择器") {
+						t.Error("unexpected shopping extraction request", in.Messages)
+					}
+					return memoryHTTPResponse(`{"has_relevant_memory":false}`), nil
+				case "route":
+					return memoryHTTPResponse(`{"route":"guide"}`), nil
+				case "intent":
+					return memoryHTTPResponse(`{"intent":"category_shop_complex","level":"P4","secondary_level":"P4C"}`), nil
+				case "need":
+					return memoryHTTPResponse("理解本轮选购需求。"), nil
+				case "answer":
+					steps++
+					last := in.Messages[len(in.Messages)-1].Content
+					if steps == 1 {
+						if !strings.Contains(last, tc.text) || !strings.Contains(last, tc.prior) ||
+							!strings.Contains(in.Messages[0].Content, "min_price") || !strings.Contains(in.Messages[0].Content, "max_price") {
+							t.Error("ReAct did not receive budget instructions and original messages", last)
+						}
+						return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"运动鞋"` + tc.price + `}}`), nil
+					}
+					if !strings.HasPrefix(last, observationPrefix) || strings.Contains(last, `"hard_constraints":`) != (tc.price != "") {
+						t.Error("unexpected price filter evidence", last)
+					}
+					return readModelResponse("<final>已按当前条件检索。<item>p_low</item><item>p_mid</item><item>p_high</item></final>"), nil
+				default:
+					return nil, fmt.Errorf("unexpected model %s", in.Model)
+				}
+			})
+
+			var shown []string
+			var end domain.SSEEvent
+			readBefore := spy.calls[toolSearchProducts]
+			message := domain.UserMessage{MessageID: run.MessageID, AccountID: run.AccountID, SessionID: run.SessionID, Content: tc.text}
+			if err := r.Stream(t.Context(), run, message, func(e domain.SSEEvent) error {
+				if e.Type == "content_delta" && e.Part != nil && e.Part.Product != nil {
+					shown = append(shown, e.Part.Product.ProductID)
+				}
+				if e.Type == "message_end" {
+					end = e
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
-			return productProjectionResponse(`{"status":"resolved","task_anchor_message_id":"outfit","facts":[{"source_message_id":"outfit","field":"category","quote":"上衣"}]}`), nil
-		}
-		if !body.Stream {
-			return productProjectionResponse(`{"route":"guide","intent":"category_shop_complex","level":"P4","has_relevant_memory":false}`), nil
-		}
-		steps++
-		switch steps {
-		case 1:
-			if !strings.Contains(body.Messages[1].Content, "预算1000，衣服+裤子+鞋子") {
-				t.Errorf("original outfit request missing from answer context: %q", body.Messages[1].Content)
+			if steps != 2 || spy.calls[toolSearchProducts] != readBefore+1 ||
+				end.Generation.TerminationReason != "final_complete" || !slices.Equal(shown, tc.wantCards) {
+				t.Fatal(steps, spy.calls, shown, end)
 			}
-			spy.recall = spy.products[:5]
-			return readModelResponse(answerSearchCall("运动鞋")), nil
-		case 2:
-			spy.recall = spy.products[5:]
-			return readModelResponse(answerSearchCall("上衣")), nil
-		default:
-			last := body.Messages[len(body.Messages)-1].Content
-			if !strings.Contains(last, `"status":"history_unresolved"`) || strings.Contains(last, `"price_target_cents"`) || strings.Contains(last, `"hard_constraints"`) {
-				t.Errorf("unverified shared budget became a unit price: %s", last)
-			}
-			return readModelResponse("<final>" + answer + "<item>shoe1</item><item>shoe2</item><item>shoe3</item><item>shoe4</item><item>shoe5</item><item>shirt</item></final>"), nil
-		}
-	})
-	var events []domain.SSEEvent
-	var cards []string
-	err := r.Stream(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, AccountID: run.AccountID, SessionID: run.SessionID, Content: "预算改为2000"}, func(e domain.SSEEvent) error {
-		events = append(events, e)
-		if e.Part != nil && e.Part.Type == "product_card" {
-			cards = append(cards, e.Part.Product.ProductID)
-		}
-		return nil
-	})
-	text, content, _ := preferenceEventChannels(events)
-	end := events[len(events)-1]
-	if err != nil || selections != 2 || steps != 3 || end.Type != "message_end" || end.Text != answer || text != answer || content != answer ||
-		!slices.Equal(cards, []string{"shoe1", "shoe2", "shoe3", "shoe4", "shoe5", "shirt"}) {
-		t.Fatal(err, steps, selections, cards, end, text, content)
+			store.history = append([]domain.ConversationRecord{{RunID: run.RunID, MessageID: run.MessageID, UserQuery: tc.text}}, store.history...)
+		})
 	}
 }

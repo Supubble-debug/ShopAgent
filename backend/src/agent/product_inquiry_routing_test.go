@@ -44,7 +44,7 @@ func TestProductInquiryRoutingThroughReact(t *testing.T) {
 			}
 			ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: tc.text}, history)
 			const modelText = "可以先看这一款，再按您的使用场景比较。"
-			modelSteps, selections := 0, 0
+			modelSteps := 0
 			r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 				var input struct {
 					Messages []ChatMessage
@@ -52,11 +52,6 @@ func TestProductInquiryRoutingThroughReact(t *testing.T) {
 				}
 				if err := json.NewDecoder(req.Body).Decode(&input); err != nil {
 					t.Fatal(err)
-				}
-				if !input.Stream && tc.checkBudget && input.Messages[0].Content == productRequirementsPrompt {
-					selections++
-					// The selector sees the older budget but omits the current one.
-					return productProjectionResponse(`{"status":"resolved","task_anchor_message_id":"earlier","facts":[{"source_message_id":"earlier","field":"budget","quote":"预算800元以内"}]}`), nil
 				}
 				if !input.Stream {
 					t.Fatal("expected a streaming ReAct request")
@@ -77,7 +72,11 @@ func TestProductInquiryRoutingThroughReact(t *testing.T) {
 					return readModelResponse("<final>已核对当前库存。<item>p_pro14</item></final>"), nil
 				}
 				if modelSteps == 1 {
-					return readModelResponse(fmt.Sprintf(`{"type":"tool_call","tool":"search_products","arguments":{"query":%q,"llm_filter_enabled":false,"rerank_model_enabled":false}}`, tc.query)), nil
+					price := ""
+					if tc.checkBudget {
+						price = `,"max_price":500`
+					}
+					return readModelResponse(fmt.Sprintf(`{"type":"tool_call","tool":"search_products","arguments":{"query":%q,"llm_filter_enabled":false,"rerank_model_enabled":false%s}}`, tc.query, price)), nil
 				}
 				last := input.Messages[len(input.Messages)-1].Content
 				if !strings.HasPrefix(last, observationPrefix) || !strings.Contains(last, `"purpose":"recommendation"`) {
@@ -126,8 +125,8 @@ func TestProductInquiryRoutingThroughReact(t *testing.T) {
 						shown = append(shown, event.Part.Product.ProductID)
 					}
 				}
-				if selections != 1 || !slices.Equal(obs.ProductIDs, []string{"p_within"}) || !slices.Equal(obs.DroppedProductIDs, []string{"p_over"}) || !slices.Equal(shown, []string{"p_within"}) {
-					t.Fatal("the current hard budget must survive the switch to recommendation", selections, shown, observationForModel(obs))
+				if !slices.Equal(obs.ProductIDs, []string{"p_within"}) || !slices.Equal(obs.DroppedProductIDs, []string{"p_over"}) || !slices.Equal(shown, []string{"p_within"}) {
+					t.Fatal("the current hard budget must survive the switch to recommendation", shown, observationForModel(obs))
 				}
 			}
 		})

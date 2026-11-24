@@ -29,43 +29,25 @@ func managesRecommendationSearch(plan runPlan) bool {
 	}
 }
 
-// Legacy recommendation keywords can contain a price. Strip it only after
-// verifying that the numeric expression is monetary.
-var recommendationPricePrefix = regexp.MustCompile(`^(?:预算\s*)?[¥￥]?\s*` + priceNumber + `\s*(?:元|块钱?)?\s*(?:以内|以下|之内|封顶)\s*的?\s*`)
-var recommendationPriceSuffix = regexp.MustCompile(`\s*(?:预算\s*)?[¥￥]?\s*` + priceNumber + `\s*(?:元|块钱?)?\s*(?:以内|以下|之内|封顶)\s*$`)
-
 var simpleRecommendation = regexp.MustCompile(`^(?:(?:请|帮我|给我)\s*)?(?:推荐|找(?:一下)?)\s*(?:(?:一|几|两|[0-9]+)[款台个件双套]\s*)?(.+)$`)
-
-func simpleBudgetRecommendationTarget(text string) string {
-	text = strings.TrimSpace(strings.TrimRight(text, "。！!"))
-	m := simpleRecommendation.FindStringSubmatch(text)
-	if len(m) == 0 || strings.ContainsAny(m[1], "，,；;\n?？") || productBudgetFromText(text, "") == nil {
-		return ""
-	}
-	target := recommendationPricePrefix.ReplaceAllString(m[1], "")
-	if target == m[1] {
-		return ""
-	}
-	return strings.TrimSpace(target)
-}
 
 // The first clause can identify a single explicit category. Leave the other
 // clauses to the model's tool arguments and the independent price checks.
 func recommendationUserScope(message domain.UserMessage) string {
 	text := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(message.Content), "。！!"))
-	if containsAny(text, []string{"?", "？"}) || requirementFollowup(text) || multipleProductBudgets(text) {
+	if containsAny(text, []string{"?", "？"}) {
 		return ""
 	}
-	clauses := monetaryClause.Split(text, -1)
+	clauses := strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune("，,。；;\n", r) })
+	if len(clauses) == 0 {
+		return ""
+	}
 	for _, clause := range clauses[1:] {
 		if simpleRecommendation.MatchString(strings.TrimSpace(clause)) {
 			return ""
 		}
 	}
 	opening := strings.TrimSpace(clauses[0])
-	if scope := simpleBudgetRecommendationTarget(opening); scope != "" {
-		return scope
-	}
 	if match := simpleRecommendation.FindStringSubmatch(opening); len(match) > 0 {
 		return strings.TrimSpace(match[1])
 	}
@@ -75,7 +57,7 @@ func recommendationUserScope(message domain.UserMessage) string {
 func (s *productSearchState) selectQuery(execCtx toolExecutionContext) (string, recommendationQueryDecision, *toolArgumentError) {
 	current, submitted := s.sources.Current, s.args.Query
 	if !execCtx.ManagedRecommendation {
-		return firstNonEmpty(simpleBudgetRecommendationTarget(current.Content), submitted), recommendationQueryDecision{}, nil
+		return submitted, recommendationQueryDecision{}, nil
 	}
 	scope := recommendationUserScope(current)
 	if scope == "" {
@@ -83,12 +65,19 @@ func (s *productSearchState) selectQuery(execCtx toolExecutionContext) (string, 
 	}
 	catalog := recommendationCategoryScope(s.categories, scope)
 	if !catalog.knows(scope) {
+		// A leading modifier can introduce a bare catalog category with 的.
+		if i := strings.LastIndex(scope, "的"); i >= 0 {
+			scope = strings.TrimSpace(scope[i+len("的"):])
+			catalog = recommendationCategoryScope(s.categories, scope)
+		}
+	}
+	if !catalog.knows(scope) {
 		// A named product or a user expression outside the category grammar
-		// keeps the normal product relevance and requirement checks.
+		// keeps the normal product relevance checks.
 		return submitted, recommendationQueryDecision{}, nil
 	}
 	decision := recommendationQueryDecision{UserScope: scope, SubmittedQuery: submitted}
-	query := stripRecommendationQueryPrice(submitted)
+	query := submitted
 	category, problem := recommendationQueryCategory(s.categories, catalog, query)
 	if problem != "" {
 		decision.Reason = "category_scope_unverified"
@@ -102,34 +91,7 @@ func (s *productSearchState) selectQuery(execCtx toolExecutionContext) (string, 
 	}
 	decision.ExecutedQuery, decision.QueryCategory = query, category
 	decision.Reason = "verified_in_scope"
-	if query != submitted {
-		decision.Reason = "verified_in_scope_price_removed"
-	}
 	return query, decision, nil
-}
-
-// Remove only a complete, explicitly monetary prefix or suffix. The model's
-// numbers are search text, never a source of a price constraint.
-func stripRecommendationQueryPrice(query string) string {
-	query = strings.TrimSpace(query)
-	for _, pattern := range []*regexp.Regexp{recommendationPricePrefix, recommendationPriceSuffix} {
-		span := pattern.FindStringIndex(query)
-		if span == nil {
-			continue
-		}
-		price := query[span[0]:span[1]]
-		if !containsAny(price, []string{"预算", "元", "块钱", "¥", "￥"}) {
-			continue
-		}
-		if span[0] > 0 {
-			previous := rune(query[span[0]-1])
-			if previous <= unicode.MaxASCII && (unicode.IsLetter(previous) || unicode.IsDigit(previous) || previous == '.') {
-				continue // A number attached to a model identifier is ambiguous.
-			}
-		}
-		query = strings.TrimSpace(strings.Trim(query[:span[0]]+query[span[1]:], " ，,；;"))
-	}
-	return query
 }
 
 const recommendationQueryQuantity = `(?i:[0-9]+(?:\.[0-9]+)?\s*(?:码|号|公斤|千克|克|kg|g)(?:以内|以下|之内)?)`

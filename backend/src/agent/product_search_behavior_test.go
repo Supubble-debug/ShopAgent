@@ -1,185 +1,87 @@
 package agent
 
 import (
-	"context"
-	"encoding/json"
-	"errors"
-	"io"
-	"net/http"
-	"os"
-	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
 )
 
-type searchBehaviorStore struct {
-	*readToolSpy
-	callsInOrder     *[]any
-	inventoryFailure bool
-}
-
-func (s *searchBehaviorStore) SearchProductsLimit(ctx context.Context, query string, limit int) []domain.ProductCard {
-	*s.callsInOrder = append(*s.callsInOrder, map[string]any{"query": query, "limit": limit})
-	return s.readToolSpy.SearchProductsLimit(ctx, query, limit)
-}
-func (s *searchBehaviorStore) ProductBrandLabels(context.Context, []string) ([]string, error) {
-	return []string{"Apple 苹果", "Huawei 华为"}, nil
-}
-func (s *searchBehaviorStore) LookupProductPresence(context.Context, []string) (domain.ProductPresenceReport, error) {
-	*s.callsInOrder = append(*s.callsInOrder, "inventory")
-	if s.inventoryFailure {
-		return domain.ProductPresenceReport{}, errors.New("fixed inventory failure")
-	}
-	return domain.ProductPresenceReport{ExecutionStatus: "ok", EvidenceScope: "test_catalog"}, nil
-}
-
-// Record mode is explicit so behavior changes can be reviewed in the snapshots.
-func TestProductSearchBehaviorBaseline(t *testing.T) {
-	cases := []struct {
-		name, text string
-		history    bool
-		mode       string
+func TestProductSearchPriceFiltersBeforeRerankAndCards(t *testing.T) {
+	for _, tc := range []struct {
+		name, prices, kind string
+		want, dropped      []string
 	}{
-		{"single_budget", "推荐 5000 元以内的手机。", false, ""},
-		{"single_budget_ranked", "推荐手机，预算5000元以内。", false, ""},
-		{"revoke_brand", "推荐手机，预算5000元以内，可以考虑苹果。", true, ""},
-		{"correct_budget", "预算改成 3000，刚才排除的品牌还是不要。", true, ""},
-		{"inherit_budget", "换一款，预算不变。", true, ""},
-		{"no_price_match", "推荐手机，预算100元以内。", false, ""},
-		{"inventory_failure", "华为手机有没有货？", false, "inventory_failure"},
-		{"rerank_failure", "推荐手机，预算5000元以内。", false, "rerank_failure"},
-		{"unresolved_history", "换一款，预算不变。", true, "unresolved"},
-		{"repeat_query", "预算改成 3000，刚才排除的品牌还是不要。", true, "repeat"},
-	}
-	for _, tc := range cases {
+		{"inclusive_bounds", `,"min_price":999.5,"max_price":1000`, "recommendations",
+			[]string{"p_min", "p_max"}, []string{"p_low", "p_high", "p_unknown"}},
+		{"only_max", `,"max_price":999.5`, "recommendations",
+			[]string{"p_low", "p_min"}, []string{"p_max", "p_high", "p_unknown"}},
+		{"only_min", `,"min_price":1000`, "recommendations",
+			[]string{"p_max", "p_high"}, []string{"p_low", "p_min", "p_unknown"}},
+		{"all_filtered", `,"min_price":999.51,"max_price":999.99`, "hard_constraints_no_match",
+			nil, []string{"p_low", "p_min", "p_max", "p_high", "p_unknown"}},
+		{"no_bounds", "", "recommendations",
+			[]string{"p_low", "p_min", "p_max", "p_high", "p_unknown"}, nil},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, spy, run, _ := rerankInputFixture(t)
-			spy.products = []domain.ProductCard{
-				{ProductID: "apple", Name: "苹果手机", Brand: "Apple 苹果", Price: "2500", StockStatus: "in_stock"},
-				{ProductID: "huawei_low", Name: "华为手机青春版", Brand: "Huawei 华为", Price: "2800", StockStatus: "in_stock"},
-				{ProductID: "huawei_high", Name: "华为手机旗舰版", Brand: "Huawei 华为", Price: "4800", StockStatus: "in_stock"},
-				{ProductID: "over", Name: "华为手机高配版", Brand: "Huawei 华为", Price: "6000", StockStatus: "in_stock"},
+			r, s, run, requests := rerankInputFixture(t)
+			s.products = []domain.ProductCard{
+				{ProductID: "p_low", Name: "运动鞋", Price: "999.49"},
+				{ProductID: "p_min", Name: "运动鞋", Price: "999.50"},
+				{ProductID: "p_max", Name: "运动鞋", Price: "1000.00"},
+				{ProductID: "p_high", Name: "运动鞋", Price: "1000.01"},
+				{ProductID: "p_unknown", Name: "运动鞋"},
 			}
-			calls := []any{}
-			r.replaceStoreForTest(&searchBehaviorStore{readToolSpy: spy, callsInOrder: &calls, inventoryFailure: tc.mode == "inventory_failure"})
-			r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
-				var payload map[string]any
-				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
-					t.Fatal(err)
-				}
-				calls = append(calls, map[string]any{"model_path": req.URL.Path, "request": payload})
-				if strings.HasSuffix(req.URL.Path, "/text-rerank") {
-					if tc.mode == "rerank_failure" {
-						return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("fixed rerank failure"))}, nil
-					}
-					input := payload["input"].(map[string]any)
-					docs := input["documents"].([]any)
-					results := []any{}
-					for i := len(docs) - 1; i >= 0; i-- {
-						results = append(results, map[string]any{"index": i, "relevance_score": 0.99 - float64(len(docs)-1-i)*0.1})
-					}
-					body, _ := json.Marshal(map[string]any{"output": map[string]any{"results": results}})
-					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
-				}
-				messages := payload["messages"].([]any)
-				system := messages[0].(map[string]any)["content"].(string)
-				if system == productRequirementsPrompt {
-					if tc.mode == "unresolved" {
-						return productProjectionResponse(`{"status":"ambiguous","clarification":"请确认预算"}`), nil
-					}
-					facts := []productRequirementFact{{MessageID: "old", Field: "category", Quote: "手机"}}
-					if tc.name == "revoke_brand" {
-						facts = []productRequirementFact{{MessageID: run.MessageID, Field: "category", Quote: "手机"}, {MessageID: run.MessageID, Field: "budget", Quote: "预算5000元以内"}}
-					} else if tc.name == "inherit_budget" {
-						facts = append(facts, productRequirementFact{MessageID: "old", Field: "budget", Quote: "预算5000元以内"})
-					} else {
-						facts = append(facts, productRequirementFact{MessageID: run.MessageID, Field: "budget", Quote: "预算改成 3000"})
-					}
-					body, _ := json.Marshal(productRequirementResolution{Status: "resolved", Anchor: "old", Facts: facts})
-					return productProjectionResponse(string(body)), nil
-				}
-				t.Fatalf("unexpected model call: %s", system)
-				return nil, nil
-			})
-			var history []domain.ConversationRecord
-			if tc.history {
-				history = []domain.ConversationRecord{{RunID: "old-run", MessageID: "old", UserQuery: "推荐手机，预算5000元以内，不要苹果。"}}
+			ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: "推荐运动鞋，预算500以内"}, nil)
+			obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","llm_filter_enabled":false`+tc.prices+`}`)
+			if !obs.OK || obs.Result["result_kind"] != tc.kind || !slices.Equal(obs.DroppedProductIDs, tc.dropped) {
+				t.Fatal(observationForModel(obs))
 			}
-			ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: tc.text}, history)
-			outcomes := []any{}
-			count := 1
-			if tc.mode == "repeat" {
-				count = 2
+			if (obs.Result["hard_constraints"] != nil) != (tc.prices != "") {
+				t.Fatal(observationForModel(obs))
 			}
-			for i := 0; i < count; i++ {
-				var obs toolObservation
-				if tc.mode == "inventory_failure" {
-					obs = r.toolCheckProductStock(ctx, mustStockArguments([]string{"华为手机"}))
-				} else {
-					raw := `{"query":"手机","llm_filter_enabled":false}`
-					if tc.history && tc.name != "revoke_brand" {
-						raw = `{"query":"手机","llm_filter_enabled":false,"negative":{"brands":["苹果"]}}`
-					}
-					obs = rerankSearch(r, ctx, run, raw)
+			if len(tc.want) == 0 {
+				if len(*requests) != 0 || len(obs.ProductIDs) != 0 || len(obs.recommendations) != 0 ||
+					!strings.Contains(obs.Message, "本次召回") || !strings.Contains(obs.Message, "999.51") ||
+					!strings.Contains(obs.Message, "不证明全库无货") {
+					t.Fatal(len(*requests), observationForModel(obs))
 				}
-				answer := reactRunResult{LastText: "固定模拟模型正文", Observations: []toolObservation{obs}, ProductIDs: obs.ProductIDs, FinalBlocks: blocksFromReact(reactAction{Type: "final"}, obs.ProductIDs, obs.ChunkIDs)}
-				var answerEvents []domain.SSEEvent
-				if err := r.guardPreferenceAnswer(ctx, run, &answer, func(e domain.SSEEvent) error { answerEvents = append(answerEvents, e); return nil }); err != nil {
-					t.Fatal(err)
-				}
-				outcomes = append(outcomes, map[string]any{"answer_text": answer.LastText, "answer_events": answerEvents, "answer_ids": answer.ProductIDs, "observation": obs, "cards": obs.recommendations, "blocks": blocksFromReact(reactAction{Type: "final"}, obs.ProductIDs, obs.ChunkIDs)})
+				return
 			}
-			actual := map[string]any{"outcomes": outcomes, "calls": calls}
-			raw, err := json.Marshal(actual)
-			if err != nil {
-				t.Fatal(err)
+			// The outbound reranker only receives price-eligible documents.
+			if len(*requests) != 1 || len((*requests)[0].Input.Documents) != len(tc.want) {
+				t.Fatal(*requests, observationForModel(obs))
 			}
-			var normalized any
-			if err = json.Unmarshal(raw, &normalized); err != nil {
-				t.Fatal(err)
-			}
-			stripSearchTiming(normalized)
-			raw, _ = json.MarshalIndent(normalized, "", "  ")
-			path := filepath.Join("testdata", "product-search-behavior", tc.name+".json")
-			if os.Getenv("SHOPAGENT_SEARCH_RECORD_BASELINE") == "1" {
-				if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-					t.Fatal(err)
-				}
-				if err = os.WriteFile(path, append(raw, '\n'), 0644); err != nil {
-					t.Fatal(err)
+			for i, document := range (*requests)[0].Input.Documents {
+				if !strings.Contains(document, "product_id: "+tc.want[i]+"\n") {
+					t.Fatal(document, tc.want[i])
 				}
 			}
-			expected, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
+			if !slices.Equal(obs.ProductIDs, tc.want) || !slices.Equal(productCardIDs(obs.recommendations), tc.want) {
+				t.Fatal(observationForModel(obs))
 			}
-			var baseline any
-			if err = json.Unmarshal(expected, &baseline); err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(baseline, normalized) {
-				t.Fatalf("behavior differs from frozen baseline\nactual: %s", raw)
-			}
-			t.Logf("ids=%v result_kind=%v calls=%d", outcomes[0].(map[string]any)["observation"].(toolObservation).ProductIDs, outcomes[0].(map[string]any)["observation"].(toolObservation).Result["result_kind"], len(calls))
 		})
 	}
 }
-func stripSearchTiming(v any) {
-	switch node := v.(type) {
-	case map[string]any:
-		for k, value := range node {
-			if k == "duration_ms" || k == "call_id" || k == "logical_call_id" {
-				delete(node, k)
-			} else {
-				stripSearchTiming(value)
-			}
-		}
-	case []any:
-		for _, value := range node {
-			stripSearchTiming(value)
-		}
+
+func TestProductSearchRechecksPricesAfterRelevance(t *testing.T) {
+	minPrice, maxPrice := int64(99950), int64(100000)
+	search := productSearchState{
+		args:        readToolArguments{Limit: 5, MinPriceCents: &minPrice, MaxPriceCents: &maxPrice},
+		diagnostics: map[string]any{},
+		relevance: productRelevanceResult{
+			Status: relevanceOK,
+			AllowedProducts: []domain.ProductCard{
+				{ProductID: "p_within", Price: "999.50"},
+				{ProductID: "p_low", Price: "999.49"},
+				{ProductID: "p_high", Price: "1000.01"},
+			},
+		},
+	}
+	obs := search.finishProductSearch()
+	if !slices.Equal(obs.ProductIDs, []string{"p_within"}) ||
+		!slices.Equal(obs.DroppedProductIDs, []string{"p_low", "p_high"}) {
+		t.Fatal(observationForModel(obs))
 	}
 }

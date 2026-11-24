@@ -2,7 +2,10 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -147,24 +150,21 @@ func (f productNegativeFilter) apply(products []domain.ProductCard) ([]domain.Pr
 	return kept, dropped, excluded
 }
 
-func (s *productSearchState) filterPurchaseAndCategory() {
-	s.eligible, s.dropped.negative, s.dropped.excluded = s.negativeFilter.apply(s.candidates)
-	s.eligible, s.dropped.category = s.categoryScope.filter(s.eligible)
-}
-
 // Apply the final price after purchase and category filtering. Each empty
 // result keeps the diagnostics from the filter that exhausted the candidates.
 func (s *productSearchState) filterProductSearchCandidates() *toolObservation {
-	s.scopeExcludedProducts()
-	structured, resolved := s.demand.structured, s.demand.resolved
 	dropped := &s.dropped
-	diagnostics, execution := s.diagnostics, s.execution
+	s.eligible, dropped.negative, dropped.excluded = s.negativeFilter.apply(s.candidates)
+	s.eligible, dropped.category = s.categoryScope.filter(s.eligible)
+	s.scopeExcludedProducts()
+	diagnostics := s.diagnostics
+	diagnostics["negative_applied"] = len(dropped.negative) > 0
 	screenedCount := len(s.candidates)
 	diagnostics["excluded_count"] = len(dropped.negative)
 	diagnostics["excluded_product_ids"] = dropped.negative
 	if len(dropped.negative) == screenedCount && len(s.candidateIDs) > 0 {
 		diagnostics["items"] = []map[string]any{}
-		diagnostics["constraints"] = structured.Constraints
+		diagnostics["constraints"] = s.structured.Constraints
 		diagnostics["result_kind"] = "user_excluded_all"
 		diagnostics["returned_count"] = 0
 		return &toolObservation{
@@ -183,17 +183,22 @@ func (s *productSearchState) filterProductSearchCandidates() *toolObservation {
 		diagnostics["items"], diagnostics["returned_count"], diagnostics["result_kind"] = []any{}, 0, "insufficient_relevance"
 		return &toolObservation{Tool: toolSearchProducts, OK: true, Message: "本次召回候选的已知目录品类与检索对象不符；不证明全库无货。", Result: diagnostics, CandidateProductIDs: s.candidateIDs, DroppedProductIDs: appendUnique(dropped.negative, dropped.category...), RelevanceStatus: relevanceNoMatch, RelevanceReason: "已知目录品类不符"}
 	}
-	s.eligible, dropped.price = filterProductsByPrice(s.eligible, resolved.Budget)
-	if resolved.Budget != nil {
-		execution["price_filter_status"] = "applied_to_recall"
-		execution["price_filtered_count"] = len(dropped.price)
-		execution["price_filtered_product_ids"] = dropped.price
-		diagnostics["hard_constraints"] = map[string]any{"price": resolved.Budget, "status": "applied_to_recall", "filtered_product_ids": dropped.price, "filtered_count": len(dropped.price), "price_basis": "current_catalog_unit_price", "scope": "bounded_recall_not_platform_absence"}
+	minPrice, maxPrice := s.args.MinPriceCents, s.args.MaxPriceCents
+	s.eligible, dropped.price = filterProductsByPrice(s.eligible, minPrice, maxPrice)
+	if minPrice != nil || maxPrice != nil {
+		price := map[string]int64{}
+		if minPrice != nil {
+			price["min_cents"] = *minPrice
+		}
+		if maxPrice != nil {
+			price["max_cents"] = *maxPrice
+		}
+		diagnostics["hard_constraints"] = map[string]any{"price": price, "status": "applied_to_recall", "filtered_product_ids": dropped.price, "filtered_count": len(dropped.price), "price_basis": "current_catalog_unit_price", "scope": "bounded_recall_not_platform_absence"}
 	}
 	if len(s.eligible) == 0 && len(dropped.price) > 0 {
-		message := "本次召回中没有可确认" + productPriceDescription(resolved.Budget) + "的商品；不能放宽预算或推荐超预算商品，也不证明全库无货。"
+		message := "本次召回中没有可确认" + productPriceDescription(minPrice, maxPrice) + "的商品；不能放宽预算或推荐超预算商品，也不证明全库无货。"
 		diagnostics["items"] = []map[string]any{}
-		diagnostics["constraints"] = structured.Constraints
+		diagnostics["constraints"] = s.structured.Constraints
 		diagnostics["result_kind"] = "hard_constraints_no_match"
 		diagnostics["returned_count"] = 0
 		return &toolObservation{Tool: toolSearchProducts, OK: true, Message: message, Result: diagnostics,
@@ -213,7 +218,7 @@ func (s *productSearchState) scopeExcludedProducts() {
 		scope := recommendationCategoryScope(s.categories, s.categoryScope.Object)
 		inScope, _ = scope.filter(inScope)
 	}
-	inScope, _ = filterProductsByPrice(inScope, s.demand.resolved.Budget)
+	inScope, _ = filterProductsByPrice(inScope, s.args.MinPriceCents, s.args.MaxPriceCents)
 	ids := make(map[string]bool, len(inScope))
 	for _, product := range inScope {
 		ids[product.ProductID] = true
@@ -223,26 +228,72 @@ func (s *productSearchState) scopeExcludedProducts() {
 	})
 }
 
-func productMatchesPrice(product domain.ProductCard, budget *productPriceConstraint) bool {
-	if budget == nil {
-		return true
-	}
-	price, err := productMoneyCents(product.Price)
-	return err == nil && (budget.MinCents == nil || price >= *budget.MinCents) && (budget.MaxCents == nil || price <= *budget.MaxCents)
-}
-
-func filterProductsByPrice(products []domain.ProductCard, budget *productPriceConstraint) ([]domain.ProductCard, []string) {
-	if budget == nil {
+func filterProductsByPrice(products []domain.ProductCard, minPrice, maxPrice *int64) ([]domain.ProductCard, []string) {
+	if minPrice == nil && maxPrice == nil {
 		return products, nil
 	}
 	allowed := make([]domain.ProductCard, 0, len(products))
-	dropped := []string{}
+	var dropped []string
 	for _, product := range products {
-		if !productMatchesPrice(product, budget) {
+		price, err := productMoneyCents(product.Price)
+		if err != nil || (minPrice != nil && price < *minPrice) || (maxPrice != nil && price > *maxPrice) {
 			dropped = append(dropped, product.ProductID)
 			continue
 		}
 		allowed = append(allowed, product)
 	}
 	return allowed, dropped
+}
+
+// Shift the decimal point in the original digits to preserve exact cents,
+// including JSON exponent notation, without passing through a float.
+func productMoneyCents(text string) (int64, error) {
+	invalid := errors.New("invalid_price")
+	mantissa, exponent, hasExponent := strings.Cut(strings.ToLower(strings.TrimSpace(text)), "e")
+	mantissa, negative := strings.CutPrefix(mantissa, "-")
+	whole, fraction, hasFraction := strings.Cut(mantissa, ".")
+	digits := whole + fraction
+	if whole == "" || (hasFraction && fraction == "") || strings.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return 0, invalid
+	}
+	digits = strings.TrimLeft(digits, "0")
+	var power int64
+	if hasExponent {
+		var err error
+		power, err = strconv.ParseInt(exponent, 10, 32)
+		if err != nil {
+			return 0, invalid
+		}
+	}
+	if digits == "" {
+		return 0, nil
+	}
+	if negative {
+		return 0, invalid
+	}
+	scale := power + 2 - int64(len(fraction))
+	if scale < 0 {
+		trimmed := strings.TrimRight(digits, "0")
+		if -scale > int64(len(digits)-len(trimmed)) {
+			return 0, invalid
+		}
+		digits = digits[:int64(len(digits))+scale]
+	} else {
+		if int64(len(digits))+scale > 19 {
+			return 0, invalid
+		}
+		digits += strings.Repeat("0", int(scale))
+	}
+	return strconv.ParseInt(digits, 10, 64)
+}
+
+func productPriceDescription(minPrice, maxPrice *int64) string {
+	format := func(n int64) string { return fmt.Sprintf("%d.%02d", n/100, n%100) }
+	if minPrice != nil && maxPrice != nil {
+		return "当前标价在" + format(*minPrice) + "至" + format(*maxPrice) + "元之间"
+	}
+	if minPrice != nil {
+		return "当前标价不低于" + format(*minPrice) + "元"
+	}
+	return "当前标价不超过" + format(*maxPrice) + "元"
 }

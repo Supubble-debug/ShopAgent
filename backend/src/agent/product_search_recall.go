@@ -11,7 +11,7 @@ func (r *Runtime) recallProductSearchCandidates(ctx context.Context, s *productS
 	if sources, err := r.productUserSources(ctx, s.run); err == nil {
 		s.sources = sources
 	}
-	s.negative = normalizeProductSearchArgument(s.args.Negative)
+	s.structured = normalizeProductSearchArguments(s.args.Constraints, s.args.Negative)
 	query, selection, selectionErr := s.selectQuery(execCtx)
 	s.selection = selection
 	if selectionErr != nil {
@@ -40,8 +40,7 @@ func (r *Runtime) recallProductSearchCandidates(ctx context.Context, s *productS
 	} else {
 		s.categoryScope = productCategoryScopeForQuery(s.categories, query)
 	}
-	s.currentPrice = productBudgetFromText(s.sources.Current.Content, s.sources.Current.MessageID)
-	s.negativeFilter = r.productNegativeFilter(ctx, s.negative, s.categories)
+	s.negativeFilter = r.productNegativeFilter(ctx, s.structured.Negative, s.categories)
 	s.candidates = products
 	s.candidateIDs = productCardIDs(products)
 	return nil

@@ -2,26 +2,20 @@ package agent
 
 import (
 	"context"
-	"slices"
 	"strings"
-
-	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
 )
 
 func (s *productSearchState) prepareDiagnostics() {
-	s.execution = productConstraintExecution(s.sources, s.demand.resolved, s.demand.structured)
 	s.diagnostics = map[string]any{
 		"purpose":                 "recommendation",
 		"requested_negative":      s.args.Negative,
-		"negative":                s.demand.structured.Negative,
+		"negative":                s.structured.Negative,
 		"constraint_status":       "validated",
-		"negative_applied":        len(s.dropped.negative) > 0,
 		"recall_count":            len(s.candidates),
 		"evidence_scope":          "bounded_recommendation_recall",
 		"platform_absence_proven": false,
 		"execution_status":        s.searchStatus,
-		"requirements":            s.demand.input.traceValue(),
-		"constraint_execution":    s.execution,
+		"requirements":            s.input.traceValue(),
 	}
 	if s.searchStatus == "degraded" {
 		s.diagnostics["query_error"] = "recall_channel_unavailable"
@@ -29,8 +23,8 @@ func (s *productSearchState) prepareDiagnostics() {
 }
 
 func (r *Runtime) rankProductSearch(ctx context.Context, s *productSearchState) {
-	structured := s.demand.structured
-	s.rerank = r.rerankProductsForSearch(ctx, s.demand.input, s.eligible, structured, s.args.RerankModelEnabled, s.work)
+	structured := s.structured
+	s.rerank = r.rerankProductsForSearch(ctx, s.input, s.eligible, structured, s.args.RerankModelEnabled, r.newRerankWork(ctx, s.run))
 	s.rerankTrace = r.productSearchRerankDiagnostics(ctx, s)
 	structured.Negative = productSearchArguments{}
 	s.relevance = r.classifyProductSearchRelevanceWithRun(ctx, s.run, s.args.Query, s.rerank.Products, structured, s.args.LLMFilterEnabled)
@@ -44,7 +38,7 @@ func (r *Runtime) rankProductSearch(ctx context.Context, s *productSearchState) 
 // before relevance classification. Candidate counts precede the reranker cap.
 func (r *Runtime) productSearchRerankDiagnostics(ctx context.Context, s *productSearchState) map[string]any {
 	rerank := s.rerank
-	structured := s.demand.structured
+	structured := s.structured
 	rerankPayload := map[string]any{
 		"enabled":                               rerank.Enabled,
 		"provider":                              rerank.Provider,
@@ -52,12 +46,11 @@ func (r *Runtime) productSearchRerankDiagnostics(ctx context.Context, s *product
 		"fallback":                              rerank.Fallback,
 		"error":                                 redactTraceText(rerank.Error),
 		"scores":                                traceRerankScores(rerank.Scores, 20),
-		"requirements":                          s.demand.input.traceValue(),
+		"requirements":                          s.input.traceValue(),
 		"input_budget_status":                   rerank.InputBudgetStatus,
 		"model_call_attempted":                  rerank.ModelCallAttempted,
 		"model_call_succeeded":                  rerank.ModelCallSucceeded,
 		"requirements_satisfied":                "not_verified_by_transmission",
-		"constraint_execution":                  s.execution,
 		"product_evidence":                      rerank.Evidence,
 		"request_budget":                        rerank.RequestBudget,
 		"candidate_count_before_configured_cap": len(s.eligible),
@@ -90,27 +83,15 @@ func (r *Runtime) productSearchRerankDiagnostics(ctx context.Context, s *product
 // finishProductSearch rechecks the price after relevance/fallback, applies the
 // display limit and assembles cards and diagnostics.
 func (s *productSearchState) finishProductSearch() toolObservation {
-	resolved, structured := s.demand.resolved, s.demand.structured
 	diagnostics, relevance := s.diagnostics, s.relevance
 	limit := s.args.Limit
-	products := relevance.AllowedProducts
-	if resolved.Budget != nil {
-		// Ranking and relevance may only return cards from the price-checked
-		// input. Verify that invariant without reparsing the prices.
-		eligibleIDs := make(map[string]bool, len(s.eligible))
-		for _, p := range s.eligible {
-			eligibleIDs[p.ProductID] = true
-		}
-		products = slices.DeleteFunc(slices.Clone(products), func(p domain.ProductCard) bool {
-			return !eligibleIDs[p.ProductID]
-		})
-		s.execution["price_final_recheck"] = "completed"
-	}
+	products, priceDropped := filterProductsByPrice(relevance.AllowedProducts, s.args.MinPriceCents, s.args.MaxPriceCents)
+	relevance.DroppedProductIDs = appendUnique(relevance.DroppedProductIDs, priceDropped...)
+	s.dropped.price = appendUnique(s.dropped.price, priceDropped...)
 	diagnostics["relevance_allowed_count"] = len(products)
 	diagnostics["relevance_dropped_count"] = len(relevance.DroppedProductIDs) - len(appendUnique(s.dropped.negative, s.dropped.price...))
 	if len(products) > limit {
 		products = products[:limit]
-		relevance.AllowedProductIDs = productCardIDs(products)
 	}
 	items := make([]map[string]any, 0, len(products))
 	productIDs := make([]string, 0, len(products))
@@ -135,7 +116,7 @@ func (s *productSearchState) finishProductSearch() toolObservation {
 		relevance.Reason = "检索成功但没有达到可挂品相关性要求的商品"
 	}
 	diagnostics["items"] = items
-	diagnostics["constraints"] = structured.Constraints
+	diagnostics["constraints"] = s.structured.Constraints
 	diagnostics["rerank"] = s.rerankTrace
 	diagnostics["returned_count"] = len(items)
 	diagnostics["result_kind"] = "recommendations"
@@ -146,11 +127,10 @@ func (s *productSearchState) finishProductSearch() toolObservation {
 			diagnostics["result_kind"] = "insufficient_relevance"
 		}
 	}
-	unverified := unverifiedProductRequirements(s.sources, resolved)
 	return toolObservation{
 		Tool:                toolSearchProducts,
 		OK:                  true,
-		Message:             productSearchMessage(relevance.Status, len(items)) + "；仅代表本次推荐候选范围，不证明全库不存在或平台不经营某品牌。" + productUnverifiedNotice(unverified),
+		Message:             productSearchMessage(relevance.Status, len(items)) + "；仅代表本次推荐候选范围，不证明全库不存在或平台不经营某品牌。",
 		Result:              diagnostics,
 		ProductIDs:          productIDs,
 		recommendations:     products,

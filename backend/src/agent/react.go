@@ -286,11 +286,15 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 		if selection, ok := observation.Result["recommendation_search"].(recommendationQueryDecision); ok && selection.ExecutedQuery != "" {
 			lastRecommendationQuery = selection.ExecutedQuery
 		}
+		filteredIDs := observation.priceDroppedIDs
 		if excludedIDs, _ := observation.Result["excluded_product_ids"].([]string); protectRecommendations && len(excludedIDs) > 0 {
+			filteredIDs = appendUnique(filteredIDs, excludedIDs...)
+		}
+		if len(filteredIDs) > 0 {
 			result.ProductIDs = slices.DeleteFunc(result.ProductIDs, func(id string) bool {
-				return slices.Contains(excludedIDs, id)
+				return slices.Contains(filteredIDs, id)
 			})
-			for _, id := range excludedIDs {
+			for _, id := range filteredIDs {
 				if !explicitAddProductIDs[id] {
 					delete(allowedAddProductIDs, id)
 				}

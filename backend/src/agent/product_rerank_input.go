@@ -9,110 +9,26 @@ import (
 	"github.com/LYP-leo/xzxg-shop/backend/src/modelbudget"
 )
 
-// This describes transmission, not interpretation or constraint satisfaction.
 // Only the server's validated sources may populate OriginalUserMessage.
 type productRerankInput struct {
-	RecallQuery         string                        `json:"recall_query"`
-	OriginalUserMessage string                        `json:"-"`
-	SourceMessageID     string                        `json:"source_message_id,omitempty"`
-	SourceStatus        string                        `json:"source_status"`
-	HistoryStatus       string                        `json:"history_status"`
-	Query               string                        `json:"requirements_text"`
-	ActiveRequirements  *productRequirementResolution `json:"active_requirements,omitempty"`
-	RemovedConstraints  []string                      `json:"removed_unverified_constraints,omitempty"`
+	RecallQuery         string `json:"recall_query"`
+	OriginalUserMessage string `json:"-"`
+	SourceMessageID     string `json:"source_message_id,omitempty"`
+	SourceStatus        string `json:"source_status"`
+	HistoryStatus       string `json:"history_status"`
+	Query               string `json:"requirements_text"`
 }
 
 func (input productRerankInput) traceValue() productRerankInput {
 	input.OriginalUserMessage = ""
 	input.Query = redactTraceText(input.Query)
-	if input.ActiveRequirements != nil {
-		copy := *input.ActiveRequirements
-		copy.Facts = append([]productRequirementFact(nil), copy.Facts...)
-		for i := range copy.Facts {
-			copy.Facts[i].Quote = redactTraceText(copy.Facts[i].Quote)
-		}
-		if copy.Budget != nil {
-			b := *copy.Budget
-			b.Quote = redactTraceText(b.Quote)
-			b.BasisQuote = redactTraceText(b.BasisQuote)
-			copy.Budget = &b
-		}
-		if copy.Extraction != nil {
-			e := *copy.Extraction
-			e.Error = redactTraceText(e.Error)
-			copy.Extraction = &e
-		}
-		input.ActiveRequirements = &copy
-	}
-	return input
-}
-
-func (input productRerankInput) withResolvedRequirements(resolved productRequirementResolution, removed []string, structured productSearchStructuredArguments) productRerankInput {
-	input.ActiveRequirements = &resolved
-	input.RemovedConstraints = removed
-	if input.OriginalUserMessage == "" {
-		return input
-	}
-	if resolved.Status == "resolved" {
-		input.HistoryStatus = "resolved_task_requirements"
-	}
-	parts := []string{"本轮用户原文：" + input.OriginalUserMessage, "召回关键词：" + input.RecallQuery}
-	if resolved.LongInput {
-		parts = []string{"当前选购任务有效需求（来源片段经核验和语义复核，完整性并非数学证明）：", "召回关键词：" + input.RecallQuery}
-		input.HistoryStatus = "available_sources_reviewed_window_completeness_unknown"
-		if resolved.Status != "resolved" {
-			parts = []string{"长需求尚未可靠确认，未提交不完整需求作为完整重排输入。", "召回关键词：" + input.RecallQuery}
-			input.HistoryStatus = "long_input_unresolved"
-		}
-	}
-	if resolved.Status == "resolved" {
-		renderFacts := resolved.Facts
-		if resolved.LongInput {
-			renderFacts = compactLongRequirementFacts(renderFacts)
-		}
-		for _, f := range renderFacts {
-			if resolved.LongInput {
-				parts = append(parts, "有效需求（"+f.Field+"）："+f.Quote)
-			} else if f.MessageID != input.SourceMessageID {
-				parts = append(parts, "继承的有效需求（"+f.Field+"）："+f.Quote)
-			}
-		}
-	}
-	parts = append(parts, "以下结构化条件已经按有效用户来源核对；不得重新采用被更正或撤销的条件。")
-	if resolved.Budget != nil {
-		parts = append(parts, "候选必须通过的价格边界："+productPriceDescription(resolved.Budget))
-	}
-	if resolved.TargetCents != nil {
-		cents := *resolved.TargetCents
-		parts = append(parts, fmt.Sprintf("目标价约%d.%02d元，可比较略高的合适商品并标明实际标价。", cents/100, cents%100))
-	} else if resolved.PriceStatus == "flexible" {
-		parts = append(parts, "价格要求含弹性或允许超预算的例外，未执行固定价格边界；保留原文进行语义匹配。")
-	}
-	if notice := productUnverifiedNotice(unverifiedProductRequirements(domain.ProductUserSources{Current: domain.UserMessage{MessageID: input.SourceMessageID, Content: input.OriginalUserMessage}}, resolved)); notice != "" {
-		if resolved.LongInput {
-			parts = append(parts, "明确的非价格硬要求仅作语义匹配，尚未核验，不能宣称全部符合。")
-		} else {
-			parts = append(parts, notice)
-		}
-	}
-	if !emptyProductSearchArguments(structured.Constraints) {
-		raw, _ := json.Marshal(structured.Constraints)
-		parts = append(parts, "正向约束："+string(raw))
-	}
-	if !emptyProductSearchArguments(structured.Negative) {
-		raw, _ := json.Marshal(structured.Negative)
-		parts = append(parts, "本次搜索排除条件："+string(raw))
-	}
-	input.Query = strings.Join(parts, "\n")
 	return input
 }
 
 func newProductRerankInput(run domain.AgentRun, sources domain.ProductUserSources, query string, structured productSearchStructuredArguments) productRerankInput {
 	input := productRerankInput{RecallQuery: query, SourceStatus: "unavailable", HistoryStatus: "not_provided"}
 	if len(sources.History) > 0 {
-		// ProductUserSources carries raw history, not a current-task projection.
-		// Current tool exclusions are already in structured.Negative;
-		// do not resurrect generic historical budgets or send unrelated chat.
+		// The main ReAct model sees history and sends the active tool arguments.
 		input.HistoryStatus = "insufficient_task_scope"
 	}
 	if validateProductUserSources(run, sources) != nil {

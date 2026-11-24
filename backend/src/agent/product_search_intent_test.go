@@ -13,8 +13,8 @@ func TestUnifiedProductSearchPriceAndRerank(t *testing.T) {
 	for _, text := range []string{"有没有500以内的鞋", "推荐500以内的鞋", "红色女鞋不是有500以内的吗", "有没有10000以内的iphone"} {
 		t.Run(text, func(t *testing.T) {
 			r, s, run, requests := rerankInputFixture(t)
-			r.replaceStoreForTest(&categoryReadToolSpy{s})
 			query, name, price, over := "鞋", "红色女鞋", "251.93", "500.01"
+			maxPrice := 500
 			if strings.HasPrefix(text, "推荐") {
 				query = "运动鞋"
 			}
@@ -23,6 +23,7 @@ func TestUnifiedProductSearchPriceAndRerank(t *testing.T) {
 			}
 			if strings.Contains(text, "iphone") {
 				query, name, price, over = "iphone", "Apple iPhone 17 Pro", "8999.00", "10000.01"
+				maxPrice = 10000
 			}
 			s.products = []domain.ProductCard{
 				{ProductID: "over", Name: name, Price: over},
@@ -34,7 +35,7 @@ func TestUnifiedProductSearchPriceAndRerank(t *testing.T) {
 				history = append(history, domain.ConversationRecord{MessageID: "old", UserQuery: "推荐运动鞋，预算800元以内"})
 			}
 			ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: text}, history)
-			args, _ := json.Marshal(map[string]any{"query": query, "llm_filter_enabled": false})
+			args, _ := json.Marshal(map[string]any{"query": query, "max_price": maxPrice, "llm_filter_enabled": false})
 			obs := r.executeTool(ctx, run, reactAction{Tool: toolSearchProducts, Arguments: args}, toolExecutionContext{
 				ManagedRecommendation: strings.HasPrefix(text, "推荐"),
 			})
@@ -42,7 +43,7 @@ func TestUnifiedProductSearchPriceAndRerank(t *testing.T) {
 				t.Fatal(s.searchQuery, s.calls, observationForModel(obs))
 			}
 			input := (*requests)[0].Input
-			if len(input.Documents) != 1 || !strings.Contains(input.Documents[0], price) || !strings.Contains(input.Query, text) || !strings.Contains(input.Query, "价格边界") {
+			if len(input.Documents) != 1 || !strings.Contains(input.Documents[0], price) || !strings.Contains(input.Query, text) {
 				t.Fatal(input)
 			}
 			t.Logf("recall=%q, outbound=%+v, returned=%v", s.searchQuery, input, obs.ProductIDs)
@@ -58,28 +59,6 @@ func TestUnifiedProductToolNegativeAndStockIndependence(t *testing.T) {
 		{ProductID: "other", Name: "Other 笔记本", Brand: "Other", Price: "3999"},
 	}
 	r.replaceStoreForTest(&preferenceTestStore{readToolSpy: s})
-	modelTransport := r.llm.http.Transport
-	r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
-		if !strings.HasSuffix(req.URL.Path, "/text-rerank") && strings.Contains(req.URL.Path, "chat/completions") {
-			var in struct {
-				Messages []ChatMessage `json:"messages"`
-			}
-			_ = json.NewDecoder(req.Body).Decode(&in)
-			if len(in.Messages) == 2 && in.Messages[0].Content == productRequirementsPrompt {
-				var input struct {
-					Current struct {
-						ID   string `json:"message_id"`
-						Text string `json:"content"`
-					} `json:"current"`
-				}
-				_ = json.Unmarshal([]byte(in.Messages[1].Content), &input)
-				got, _ := json.Marshal(map[string]any{"status": "resolved", "task_anchor_message_id": input.Current.ID, "facts": []productRequirementFact{{MessageID: input.Current.ID, Field: "other", Quote: input.Current.Text}}})
-				return productProjectionResponse(string(got)), nil
-			}
-			t.Fatal("unexpected added preference model call")
-		}
-		return modelTransport.RoundTrip(req)
-	})
 	edit := func(id, text string) domain.ConversationRecord {
 		return domain.ConversationRecord{MessageID: id, RunID: "run-" + id, UserQuery: text}
 	}

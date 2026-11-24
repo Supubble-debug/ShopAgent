@@ -86,6 +86,7 @@ type toolObservation struct {
 	Orders              []domain.Order         `json:"-"`
 	recommendations     []domain.ProductCard
 	excludedProducts    []excludedProduct
+	priceDroppedIDs     []string
 	DurationMS          int64 `json:"duration_ms"`
 }
 
@@ -134,6 +135,8 @@ type ProductSearchEvalRequest struct {
 	Limit              int                    `json:"limit,omitempty"`
 	Constraints        productSearchArguments `json:"constraints,omitempty"`
 	Negative           productSearchArguments `json:"negative,omitempty"`
+	MinPrice           json.Number            `json:"min_price,omitempty"`
+	MaxPrice           json.Number            `json:"max_price,omitempty"`
 	RerankModelEnabled *bool                  `json:"rerank_model_enabled,omitempty"`
 	LLMFilterEnabled   *bool                  `json:"llm_filter_enabled,omitempty"`
 }

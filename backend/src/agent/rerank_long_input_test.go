@@ -30,18 +30,12 @@ func (s *rerankDetailSpy) ProductDetailsForRerank(_ context.Context, ids []strin
 	return s.rows, s.err
 }
 
-type rerankCitedTest struct {
-	rerankFact
-	Sources []rerankSpan `json:"sources"`
-}
 type extractionRecorder struct {
-	r          *Runtime
-	requests   *[]recordedProductRerank
-	calls      atomic.Int32
-	transform  func(rerankBlockOutput) rerankBlockOutput
-	merge      func([]rerankCitedTest) rerankMerge
-	auditIssue bool
-	failure    bool
+	r         *Runtime
+	requests  *[]recordedProductRerank
+	calls     atomic.Int32
+	transform func(rerankBlockOutput) rerankBlockOutput
+	failure   bool
 }
 
 func newExtractionRecorder(t *testing.T) (*Runtime, *readToolSpy, domain.AgentRun, *extractionRecorder) {
@@ -73,57 +67,13 @@ func newExtractionRecorder(t *testing.T) (*Runtime, *readToolSpy, domain.AgentRu
 				if !s.Protected && !containsAny(s.Text, []string{"偏好", "运动鞋", "夏天", "轻便", "透气", "外观", "每天", "主要", "使用者"}) && !containsString([]string{"name", "brand", "category", "merchant", "tags", "selling_points"}, s.Field) {
 					continue
 				}
-				kind, op := "other", "assert"
-				if productBudgetMention(s.Text) {
-					kind = "budget"
-				}
-				if containsAny(s.Text, []string{"改成", "改为"}) {
-					op = "correct"
-				}
-				if containsAny(s.Text, []string{"取消", "预算不限"}) {
-					op = "revoke"
-				}
-				if strings.Contains(s.Text, "可以") {
-					op = "allow"
-				}
-				out.Facts = append(out.Facts, rerankFact{Kind: kind, Operation: op, Task: "source-supported", SpanIDs: []string{s.ID}})
+				out.Facts = append(out.Facts, rerankFact{Kind: "other", SpanIDs: []string{s.ID}})
 			}
 			if rec.transform != nil {
 				out = rec.transform(out)
 			}
 			raw, _ := json.Marshal(out)
-			return productProjectionResponse(string(raw)), nil
-		case rerankMergePrompt:
-			var in struct {
-				Facts   []rerankCitedTest `json:"facts"`
-				Current string            `json:"current_message_id"`
-			}
-			_ = json.Unmarshal([]byte(body.Messages[1].Content), &in)
-			out := rerankMerge{Status: "resolved", Anchor: in.Current}
-			for _, f := range in.Facts {
-				out.Decisions = append(out.Decisions, rerankDecision{ID: f.ID, State: "active", Related: []string{}})
-			}
-			if rec.merge != nil {
-				out = rec.merge(in.Facts)
-			}
-			raw, _ := json.Marshal(out)
-			return productProjectionResponse(string(raw)), nil
-		case rerankAuditPrompt:
-			var in struct {
-				ID    int          `json:"block_id"`
-				Spans []rerankSpan `json:"spans"`
-			}
-			_ = json.Unmarshal([]byte(body.Messages[1].Content), &in)
-			ids := []string{}
-			for _, s := range in.Spans {
-				ids = append(ids, s.ID)
-			}
-			issues := []string{}
-			if rec.auditIssue {
-				issues = append(issues, "scope unresolved")
-			}
-			raw, _ := json.Marshal(map[string]any{"block_id": in.ID, "checked_span_ids": ids, "issues": issues})
-			return productProjectionResponse(string(raw)), nil
+			return memoryHTTPResponse(string(raw)), nil
 		default:
 			t.Fatalf("unexpected extraction prompt: %s", body.Messages[0].Content)
 			return nil, errors.New("unexpected_prompt")
@@ -245,111 +195,6 @@ func TestRerankDetailUnavailableIdentityAndDisabled(t *testing.T) {
 		})
 	}
 }
-func TestRerankLongUserOver32AndTailActualHTTP(t *testing.T) {
-	r, _, run, rec := newExtractionRecorder(t)
-	pref := ""
-	for i := 0; i < 41; i++ {
-		pref += fmt.Sprintf("偏好第%d项清爽风格。", i)
-	}
-	text := "运动鞋。" + strings.Repeat("背景介绍。", 600) + pref + "每天步行一万步。厚底可以，只要轻。预算800元以内。"
-	ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: text}, nil)
-	obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","llm_filter_enabled":false}`)
-	if len(*rec.requests) != 1 {
-		t.Fatal(observationForModel(obs), rec.calls.Load())
-	}
-	q := (*rec.requests)[0].Input.Query
-	for _, want := range []string{"预算800元以内", "每天步行一万步", "厚底可以，只要轻"} {
-		if !strings.Contains(q, want) {
-			t.Fatal(q)
-		}
-	}
-	if strings.Contains(q, strings.Repeat("背景介绍。", 20)) || strings.Contains(q, text) {
-		t.Fatal("full long original duplicated")
-	}
-	res := rerankDetails(t, obs)["requirements"].(map[string]any)["active_requirements"].(map[string]any)
-	if len(res["facts"].([]any)) <= 32 {
-		t.Fatal("fact cap", res)
-	}
-	t.Logf("actual recorded query=%s; generation attempts=%d; resolution=%v", q, rec.calls.Load(), res["extraction"])
-}
-func TestRerankLongUserTaskCorrectionsAndAmbiguity(t *testing.T) {
-	for _, mode := range []string{"800", "revoked", "exception", "ambiguous", "audit_issue"} {
-		t.Run(mode, func(t *testing.T) {
-			r, _, run, rec := newExtractionRecorder(t)
-			current := strings.Repeat("背景介绍。", 400) + "回到自己那双运动鞋，预算改成800元以内，其他要求不变。"
-			if mode == "revoked" {
-				current = strings.Repeat("背景介绍。", 400) + "自己那双鞋预算不限，其他要求不变。"
-			}
-			if mode == "exception" {
-				current = strings.Repeat("背景介绍。", 400) + "自己那双运动鞋预算500元以内。" + strings.Repeat("背景介绍。", 400) + "超过一点我也接受。"
-			}
-			history := []domain.ConversationRecord{{MessageID: "self", UserQuery: "给自己买夏天通勤运动鞋。每天一万步。预算500元以内。"}, {MessageID: "father", UserQuery: "给父亲买运动鞋，预算2000元以内。"}, {MessageID: "mouse", UserQuery: "另外买鼠标，预算100元以内。"}}
-			rec.merge = func(facts []rerankCitedTest) rerankMerge {
-				out := rerankMerge{Status: "resolved", Anchor: "self"}
-				newID := ""
-				for _, f := range facts {
-					if len(f.Sources) > 0 && f.Sources[0].SourceID == run.MessageID && productBudgetMention(f.Sources[0].Text) {
-						newID = f.ID
-					}
-				}
-				for _, f := range facts {
-					state := "active"
-					related := []string{}
-					sid := f.Sources[0].SourceID
-					if sid == "father" || sid == "mouse" {
-						state = "other_task"
-					}
-					if sid == "self" && productBudgetMention(f.Sources[0].Text) {
-						state = "superseded"
-						related = []string{newID}
-					}
-					out.Decisions = append(out.Decisions, rerankDecision{ID: f.ID, State: state, Related: related})
-				}
-				if mode == "ambiguous" {
-					out.Status = "ambiguous"
-					out.Clarification = "请明确是自己还是父亲的鞋。"
-				}
-				return out
-			}
-			if mode == "exception" { // A new assertion may supersede a cap only with a source-supported operation.
-				rec.transform = func(out rerankBlockOutput) rerankBlockOutput {
-					if out.Owner == run.MessageID {
-						for i := range out.Facts {
-							if out.Facts[i].Kind == "budget" {
-								out.Facts[i].Operation = "correct"
-							}
-						}
-					}
-					return out
-				}
-			}
-			rec.auditIssue = mode == "audit_issue"
-			ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: current}, history)
-			obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","llm_filter_enabled":false}`)
-			if mode == "ambiguous" || mode == "audit_issue" {
-				if !obs.OK || obs.Result["clarification_required"] == true || len(obs.ProductIDs) == 0 {
-					t.Fatal(observationForModel(obs))
-				}
-				return
-			}
-			if len(*rec.requests) != 1 {
-				t.Fatal(observationForModel(obs))
-			}
-			q := (*rec.requests)[0].Input.Query
-			if strings.Contains(q, "2000") || strings.Contains(q, "100元") || strings.Contains(q, "父亲") {
-				t.Fatal("other task leaked", q)
-			}
-			res := rerankDetails(t, obs)["requirements"].(map[string]any)["active_requirements"].(map[string]any)
-			if mode == "800" {
-				if strings.Contains(q, "500元") || res["price_status"] != "strict" {
-					t.Fatal(q, res)
-				}
-			} else if res["price_status"] == "strict" {
-				t.Fatal("old/elastic cap revived", q, res)
-			}
-		})
-	}
-}
 func TestRerankExtractionFailuresAndLimits(t *testing.T) {
 	for _, mode := range []string{"forged", "omitted", "wrong_owner", "invalid_json", "unavailable", "budget", "call_limit", "canceled", "deadline", "model_failure"} {
 		t.Run(mode, func(t *testing.T) {
@@ -425,23 +270,14 @@ func TestRerankExtractionCacheConcurrencyAndConfigIsolation(t *testing.T) {
 		t.Fatal("model config not isolated", err, rec.calls.Load())
 	}
 }
-func TestRerankLongDisabledKeepsPriceAndProductFailureUsesRule(t *testing.T) {
+func TestRerankLongProductWithExtractionDisabledUsesPriceFilteredFallback(t *testing.T) {
 	r, s, run, rec := newExtractionRecorder(t)
 	setReadConfig(t, r, "retrieval.product.rerank.extraction.enabled", "false")
-	text := strings.Repeat("背景介绍。", 900) + "预算500以内。"
-	ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: text}, nil)
-	obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","llm_filter_enabled":false}`)
-	if !obs.OK || obs.Result["clarification_required"] == true || obs.Result["hard_constraints"] == nil || rec.calls.Load() != 0 {
-		t.Fatal(observationForModel(obs))
-	}
-	// A short trusted requirement keeps the old rule fallback; prices still filter.
-	requestsBefore := len(*rec.requests)
 	s.products = append(s.products, domain.ProductCard{ProductID: "expensive", Name: "运动鞋", Price: "501.00"})
 	s.products[0].RecommendReason = strings.Repeat("长商品介绍。", 1500) + "尾部不宜长路。"
-	ctx = withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: "运动鞋预算500以内"}, nil)
-	obs = rerankSearch(r, ctx, run, `{"query":"运动鞋","llm_filter_enabled":false}`)
+	obs := rerankSearch(r, t.Context(), run, `{"query":"运动鞋","max_price":500,"llm_filter_enabled":false}`)
 	d := rerankDetails(t, obs)
-	if d["provider"] != "rule" || d["fallback"] != true || len(obs.ProductIDs) != 1 || obs.ProductIDs[0] == "expensive" || len(*rec.requests) != requestsBefore {
+	if d["provider"] != "rule" || d["fallback"] != true || len(obs.ProductIDs) != 1 || obs.ProductIDs[0] == "expensive" || len(*rec.requests) != 0 || rec.calls.Load() != 0 {
 		t.Fatal(observationForModel(obs))
 	}
 }
@@ -453,75 +289,13 @@ func setReadConfig(t *testing.T, r *Runtime, key, value string) {
 	}
 }
 
-func TestRerankContiguousPositionsAndMergeRejection(t *testing.T) {
-	// A partition boundary must not turn 500 into 50, or lose the following exception.
-	text := strings.Repeat("甲", 507) + "预算500元以内。超过一点也接受。"
-	spans := rerankSourceSpans(rerankSource{ID: "message", Owner: "message", Field: "user", Text: text})
-	facts := []productRequirementFact{}
-	for _, s := range spans {
-		facts = append(facts, productRequirementFact{MessageID: "message", Field: "budget", Quote: s.Text, StartRune: s.Start, EndRune: s.End})
-	}
-	merged := compactLongRequirementFacts(facts)
-	if len(merged) != 1 || merged[0].Quote != text || productBudgetFromText(merged[0].Quote, "message") != nil {
-		t.Fatal("boundary changed budget", merged)
-	}
-	sources := domain.ProductUserSources{Current: domain.UserMessage{MessageID: "message", Content: text}}
-	res := productRequirementResolution{Status: "resolved", Anchor: "message", LongInput: true, Facts: facts}
-	if err := validateProductRequirements(&res, sources); err != nil || res.Budget != nil {
-		t.Fatal(err, res)
-	}
-	res.Facts[0].StartRune++
-	if validateProductRequirements(&res, sources) == nil {
-		t.Fatal("forged source position accepted")
-	}
-	x := rerankExtracted{Spans: map[string]rerankSpan{"old": {SourceID: "message", Start: 20}, "new": {SourceID: "message", Start: 10}}, Facts: []rerankFact{{ID: "old", Operation: "assert", SpanIDs: []string{"old"}}, {ID: "new", Operation: "correct", SpanIDs: []string{"new"}}}}
-	m := rerankMerge{Status: "resolved", Anchor: "message", Decisions: []rerankDecision{{ID: "old", State: "superseded", Related: []string{"new"}}, {ID: "new", State: "active"}}}
-	if validateRerankMerge(m, x, map[string]int{"message": 0}) == nil {
-		t.Fatal("reverse correction accepted")
-	}
-	m.Decisions = m.Decisions[1:]
-	if validateRerankMerge(m, x, map[string]int{"message": 0}) == nil {
-		t.Fatal("unprocessed fact accepted")
-	}
-}
-func TestRerankSameMessageTailCorrectionActualHTTP(t *testing.T) {
-	r, _, run, rec := newExtractionRecorder(t)
-	text := "运动鞋预算500元以内。" + strings.Repeat("背景介绍。", 500) + "现在预算改成800元以内。厚底可以，只要轻。外观要求取消，优先走路舒服。"
-	rec.merge = func(facts []rerankCitedTest) rerankMerge {
-		m := rerankMerge{Status: "resolved", Anchor: run.MessageID}
-		newID := ""
-		for _, f := range facts {
-			if strings.Contains(f.Sources[0].Text, "改成800") {
-				newID = f.ID
-			}
-		}
-		for _, f := range facts {
-			d := rerankDecision{ID: f.ID, State: "active"}
-			if strings.Contains(f.Sources[0].Text, "500元") {
-				d.State = "superseded"
-				d.Related = []string{newID}
-			}
-			m.Decisions = append(m.Decisions, d)
-		}
-		return m
-	}
-	ctx := withProductUserSources(t.Context(), run, domain.UserMessage{MessageID: run.MessageID, Content: text}, nil)
-	obs := rerankSearch(r, ctx, run, `{"query":"运动鞋","llm_filter_enabled":false}`)
-	if len(*rec.requests) != 1 {
-		t.Fatal(observationForModel(obs))
-	}
-	q := (*rec.requests)[0].Input.Query
-	if strings.Contains(q, "500元") || !strings.Contains(q, "改成800") || !strings.Contains(q, "外观要求取消，优先走路舒服") {
-		t.Fatal(q)
-	}
-}
 func TestRerankActualMalformedJSONTimeoutAndCacheWaitCancel(t *testing.T) {
 	for _, mode := range []string{"malformed", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			r, _, run, _ := newExtractionRecorder(t)
 			r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 				if mode == "malformed" {
-					return productProjectionResponse("not JSON"), nil
+					return memoryHTTPResponse("not JSON"), nil
 				}
 				<-req.Context().Done()
 				return nil, req.Context().Err()
@@ -567,7 +341,7 @@ func (c *recordingRerankCounter) Count(raw []byte) (modelbudget.Count, error) {
 	c.payload = append([]byte{}, raw...)
 	return modelbudget.Count{Tokens: c.tokens, Method: "synthetic_verified_endpoint_adapter", Version: "test1", Source: "controlled_test"}, nil
 }
-func TestRerankVerifiedEndpointCounterAndUserCacheIsolation(t *testing.T) {
+func TestRerankVerifiedEndpointCounter(t *testing.T) {
 	for _, tokens := range []int{100, 130001} {
 		t.Run(fmt.Sprint(tokens), func(t *testing.T) {
 			r, _, run, requests := rerankInputFixture(t)
@@ -601,17 +375,7 @@ func TestRerankVerifiedEndpointCounterAndUserCacheIsolation(t *testing.T) {
 			}
 		})
 	}
-	a := domain.ProductUserSources{Current: domain.UserMessage{MessageID: "m", Content: "自己预算500"}}
-	b := a
-	b.Current.Content = "父亲预算800"
-	if productRequirementCacheKey(a, "鞋") == productRequirementCacheKey(b, "鞋") {
-		t.Fatal("task/message update reused old key")
-	}
-	b = a
-	b.History = []domain.ConversationRecord{{MessageID: "h", UserQuery: "预算不限"}}
-	if productRequirementCacheKey(a, "鞋") == productRequirementCacheKey(b, "鞋") {
-		t.Fatal("history update reused old key")
-	}
+
 }
 
 func TestRerankCoreFieldsCannotBeDiscardedByExtraction(t *testing.T) {

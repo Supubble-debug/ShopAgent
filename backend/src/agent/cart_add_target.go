@@ -118,7 +118,10 @@ func cartMatches(tokens []string, text string) bool {
 // Keep conditional, quoted, interrogative and tentative writes out of the
 // deterministic cart path. Shopping preference tools do not use this guard.
 func nonAffirmativeCartRequest(text string) bool {
-	return isQuestionOrReported(text) || containsAny(text, []string{"如果", "假如", "要是", "除非", "尽量", "最好", "优先", "倾向", "不太想"})
+	return strings.ContainsAny(text, "?？“”\"") || strings.HasSuffix(strings.TrimRight(strings.TrimSpace(text), "。！!"), "吗") ||
+		strings.HasSuffix(strings.TrimSpace(text), "呢") ||
+		containsAny(text, []string{"你说", "他说", "她说", "有人说", "据说", "助手说"}) ||
+		containsAny(text, []string{"如果", "假如", "要是", "除非", "尽量", "最好", "优先", "倾向", "不太想"})
 }
 
 func cartPositive(q string) bool {

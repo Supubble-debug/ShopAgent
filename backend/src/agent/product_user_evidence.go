@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
@@ -16,7 +15,6 @@ type productUserKey struct{}
 type productUserScope struct {
 	AccountID, RunID string
 	Sources          domain.ProductUserSources
-	Requirements     *productRequirementCache
 }
 
 func withProductUserSources(ctx context.Context, run domain.AgentRun, message domain.UserMessage, history []domain.ConversationRecord) context.Context {
@@ -36,10 +34,9 @@ func withProductUserSources(ctx context.Context, run domain.AgentRun, message do
 		}
 	}
 	return context.WithValue(ctx, productUserKey{}, productUserScope{
-		AccountID:    run.AccountID,
-		RunID:        run.RunID,
-		Sources:      domain.ProductUserSources{Current: message, History: history},
-		Requirements: &productRequirementCache{},
+		AccountID: run.AccountID,
+		RunID:     run.RunID,
+		Sources:   domain.ProductUserSources{Current: message, History: history},
 	})
 }
 
@@ -88,34 +85,6 @@ func validateProductUserSources(run domain.AgentRun, sources domain.ProductUserS
 		seen[h.MessageID] = true
 	}
 	return nil
-}
-
-type productRequirementCache struct {
-	mu           sync.Mutex
-	requirements map[string]productRequirementResolution
-}
-
-func requirementCache(ctx context.Context, run domain.AgentRun) *productRequirementCache {
-	if scope, ok := productUserScopeForRun(ctx, run); ok {
-		return scope.Requirements
-	}
-	return nil
-}
-
-func (s *productRequirementCache) cachedRequirements(sources domain.ProductUserSources, query string) (productRequirementResolution, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	result, ok := s.requirements[productRequirementCacheKey(sources, query)]
-	return result, ok
-}
-
-func (s *productRequirementCache) rememberRequirements(sources domain.ProductUserSources, query string, result productRequirementResolution) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.requirements == nil {
-		s.requirements = map[string]productRequirementResolution{}
-	}
-	s.requirements[productRequirementCacheKey(sources, query)] = result
 }
 
 func originalShoppingHistory(records []domain.ConversationRecord) string {

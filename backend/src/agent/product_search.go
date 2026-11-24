@@ -7,29 +7,25 @@ import (
 	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
 )
 
-// productSearchState belongs to a single search. ReAct supplies query history,
-// and only the user preference and requirement cache is shared across calls.
+// productSearchState belongs to a single search. Each call supplies its own price bounds.
 type productSearchState struct {
 	run        domain.AgentRun
 	args       readToolArguments
 	sources    domain.ProductUserSources
-	negative   productSearchArguments
+	structured productSearchStructuredArguments
 	categories []domain.Category
 	selection  recommendationQueryDecision
 
 	searchStatus  string
 	categoryScope productCategoryScope
-	currentPrice  *productPriceConstraint
 	candidates    []domain.ProductCard
 	candidateIDs  []string
 
 	negativeFilter productNegativeFilter
 	eligible       []domain.ProductCard
 	dropped        productSearchDropped
-	demand         productSearchDemand
-	work           *rerankWork
+	input          productRerankInput
 
-	execution   map[string]any
 	diagnostics map[string]any
 	rerank      productRerankResult
 	rerankTrace map[string]any
@@ -55,12 +51,7 @@ func (r *Runtime) runProductSearch(ctx context.Context, search *productSearchSta
 	if early := r.recallProductSearchCandidates(ctx, search, execCtx); early != nil {
 		return *early
 	}
-	search.work = r.newRerankWork(ctx, search.run)
-
-	// Resolve demand against the same candidates that survived the first two
-	// filters. Only the final resolved budget can set the actual price drops.
-	search.filterPurchaseAndCategory()
-	search.demand = r.resolveProductSearchDemand(ctx, search)
+	search.input = newProductRerankInput(search.run, search.sources, search.args.Query, search.structured)
 	search.prepareDiagnostics()
 	if early := search.filterProductSearchCandidates(); early != nil {
 		return *early
@@ -72,6 +63,7 @@ func (r *Runtime) runProductSearch(ctx context.Context, search *productSearchSta
 
 func (s *productSearchState) completeObservation(observation toolObservation) toolObservation {
 	observation.excludedProducts = s.dropped.excluded
+	observation.priceDroppedIDs = s.dropped.price
 	if s.selection.UserScope != "" {
 		attachRecommendationSearch(&observation, s.selection, s.categoryScope, s.searchStatus)
 	}

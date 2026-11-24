@@ -9,7 +9,7 @@ import (
 )
 
 var readToolFields = map[string][]string{
-	toolSearchProducts:    {"query", "limit", "constraints", "negative", "rerank_model_enabled", "llm_filter_enabled"},
+	toolSearchProducts:    {"query", "limit", "constraints", "negative", "min_price", "max_price", "rerank_model_enabled", "llm_filter_enabled"},
 	toolCheckProductStock: {"targets", "min_price_cents", "max_price_cents"},
 	toolSearchImage:       {"file_id", "object_key", "image_url", "limit"},
 	toolSearchKnowledge:   {"query", "document_title", "document_id", "product_id", "limit"},
@@ -24,8 +24,7 @@ type readToolArguments struct {
 	Query, DocumentTitle, DocumentID, ProductID, OrderID, MerchantID, Status string
 	FileID, ObjectKey, ImageURL                                              string
 	Limit                                                                    int
-	// Negative is a proposal. Effective exclusions are derived from original
-	// user sources on every attempt; omitting it cannot cancel a confirmed rule.
+	// Negative and price bounds come from the current tool call.
 	Constraints, Negative                productSearchArguments
 	RerankModelEnabled, LLMFilterEnabled *bool
 	StockTargets                         []string
@@ -56,6 +55,11 @@ func decodeReadArguments(tool string, raw json.RawMessage, checkCross bool) (rea
 		defaultLimit, maxLimit = 5, 10
 		args.Constraints = o.productConstraints("constraints")
 		args.Negative = o.productConstraints("negative")
+		args.MinPriceCents = o.productPriceField("min_price")
+		args.MaxPriceCents = o.productPriceField("max_price")
+		if args.MinPriceCents != nil && args.MaxPriceCents != nil && *args.MinPriceCents > *args.MaxPriceCents {
+			o.fail("invalid_value", "max_price", "价格上限不能低于下限")
+		}
 		args.RerankModelEnabled = o.boolField("rerank_model_enabled")
 		args.LLMFilterEnabled = o.boolField("llm_filter_enabled")
 	case toolCheckProductStock:
@@ -125,6 +129,23 @@ func decodeReadArguments(tool string, raw json.RawMessage, checkCross bool) (rea
 		return readToolArguments{}, o.err
 	}
 	return args, nil
+}
+
+func (o *toolArgumentObject) productPriceField(name string) *int64 {
+	raw, exists := o.field(name, false)
+	if !exists {
+		return nil
+	}
+	if raw[0] != '-' && (raw[0] < '0' || raw[0] > '9') {
+		o.fail("invalid_type", name, "必须是以元为单位的 JSON 数字")
+		return nil
+	}
+	cents, err := productMoneyCents(string(raw))
+	if err != nil {
+		o.fail("invalid_value", name, "价格必须非负、可精确换算为整数分，且在 int64 范围内")
+		return nil
+	}
+	return &cents
 }
 
 func (o *toolArgumentObject) productConstraints(name string) productSearchArguments {

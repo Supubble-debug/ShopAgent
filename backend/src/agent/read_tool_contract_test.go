@@ -260,3 +260,54 @@ func TestReadToolsAcceptScalarStringBoundariesAndListDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchProductPriceArgumentContract(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields string
+		min, max     int64
+	}{
+		{"omitted", "", -1, -1},
+		{"one_sided_decimal", `,"min_price":999.5`, 99950, -1},
+		{"one_sided_integer", `,"max_price":3000`, -1, 300000},
+		{"inclusive_equal", `,"min_price":0.100,"max_price":1e-1`, 10, 10},
+		{"explicit_zero", `,"min_price":0,"max_price":-0.00`, 0, 0},
+		{"max_int64_cents", `,"max_price":92233720368547758.07`, -1, 9223372036854775807},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := decodeReadToolArguments(toolSearchProducts, json.RawMessage(`{"query":"运动鞋"`+tc.fields+`}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, got := range []*int64{args.MinPriceCents, args.MaxPriceCents} {
+				want := []int64{tc.min, tc.max}[i]
+				if (got == nil) != (want == -1) || (got != nil && *got != want) {
+					t.Fatalf("bounds %v: expected %d cents at index %d, got %v", tc.fields, want, i, got)
+				}
+			}
+		})
+	}
+	for _, tc := range []struct{ fields, code, field string }{
+		{`"min_price":-1`, "invalid_value", "min_price"},
+		{`"max_price":-0.01`, "invalid_value", "max_price"},
+		{`"min_price":1000.01,"max_price":1000`, "invalid_value", "max_price"},
+		{`"max_price":1.001`, "invalid_value", "max_price"},
+		{`"max_price":92233720368547758.08`, "invalid_value", "max_price"},
+		{`"max_price":1e9999999999`, "invalid_value", "max_price"},
+		{`"max_price":"999.5"`, "invalid_type", "max_price"},
+		{`"min_price":true`, "invalid_type", "min_price"},
+		{`"max_price":null`, "null_not_allowed", "max_price"},
+		{`"max_price":0,"max_price":1`, "duplicate_field", "max_price"},
+		{`"max_price_cents":300000`, "unknown_field", "max_price_cents"},
+	} {
+		for _, direct := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/direct=%t", tc.fields, direct), func(t *testing.T) {
+				s := newReadToolSpy()
+				obs := invokeReadTool(readRuntime(s), toolSearchProducts, `{"query":"运动鞋",`+tc.fields+`}`, direct)
+				assertWriteArgumentError(t, obs, tc.code, tc.field)
+				if len(s.calls) != 0 {
+					t.Fatal("invalid prices reached the store", s.calls)
+				}
+			})
+		}
+	}
+}

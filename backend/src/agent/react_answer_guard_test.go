@@ -62,9 +62,9 @@ func TestReactAnswerGuardPreservesProseAfterEmptyFirstSearchOutsideFixedScope(t 
 		steps++
 		switch steps {
 		case 1:
-			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"裤子","rerank_model_enabled":false,"llm_filter_enabled":false}}`), nil
+			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"裤子","max_price":500,"rerank_model_enabled":false,"llm_filter_enabled":false}}`), nil
 		case 2:
-			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"休闲裤","rerank_model_enabled":false,"llm_filter_enabled":false}}`), nil
+			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"休闲裤","max_price":500,"rerank_model_enabled":false,"llm_filter_enabled":false}}`), nil
 		default:
 			return readModelResponse(`<final>为你挑了两款500元以内的休闲裤：第一款直筒修身显腿长<item>p_pants1</item>，第二款宽松透气适合通勤<item>p_pants2</item>。</final>`), nil
 		}
@@ -138,7 +138,7 @@ func TestReactAnswerGuardPreservesProseAndAppendsExclusionNoticeWithCardWhitelis
 	r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 		steps++
 		if steps == 1 {
-			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"手机","negative":{"brands":["苹果"]},"rerank_model_enabled":false,"llm_filter_enabled":false}}`), nil
+			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"手机","max_price":6000,"negative":{"brands":["苹果"]},"rerank_model_enabled":false,"llm_filter_enabled":false}}`), nil
 		}
 		return readModelResponse(`<final>推荐这两款6000元以内的高性价比手机：华为拍照稳<item>p_huawei</item><item>p_apple_1</item><item>p_apple_over</item><item>p_airpods</item>，小米续航强<item>p_xiaomi</item><item>p_over</item>。</final>`), nil
 	})
@@ -198,7 +198,7 @@ func TestReactAnswerGuardPreservesProseAndAppendsExclusionNoticeWithCardWhitelis
 		}
 	}
 	spy.recall["手机"] = excluded
-	observation := r.toolSearchProducts(ctx, run, json.RawMessage(`{"query":"手机","negative":{"brands":["苹果"]},"rerank_model_enabled":false,"llm_filter_enabled":false}`))
+	observation := r.toolSearchProducts(ctx, run, json.RawMessage(`{"query":"手机","max_price":6000,"negative":{"brands":["苹果"]},"rerank_model_enabled":false,"llm_filter_enabled":false}`))
 	if observation.Result["result_kind"] != "user_excluded_all" || observation.Result["excluded_count"] != len(excluded) ||
 		!slices.Equal(observation.DroppedProductIDs, productCardIDs(excluded)) || len(observation.excludedProducts) != 6 {
 		t.Fatal(observationForModel(observation), observation.excludedProducts)
@@ -258,6 +258,9 @@ func TestReactKeepsModelAnswerWhenProductSearchIsEmpty(t *testing.T) {
 			r.llm.http.Transport = writeToolRoundTripper(func(*http.Request) (*http.Response, error) {
 				steps++
 				if steps == 1 {
+					if tc.kind == "hard_constraints_no_match" {
+						return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"运动鞋","max_price":500}}`), nil
+					}
 					return readModelResponse(answerSearchCall(tc.search)), nil
 				}
 				return readModelResponse("<final>" + tc.prose + "<item>over</item><item>invented</item></final>"), nil
@@ -419,7 +422,7 @@ func TestReactFallsBackForWhitespaceOnlyAnswer(t *testing.T) {
 }
 
 func TestReactFinalReservedProtocolTolerance(t *testing.T) {
-	runSearchBudgetScenario := func(t *testing.T, query string, searchQueries []string, brands []string, recall map[string][]domain.ProductCard, reservedRaw string) (reactRunResult, string, string, []string, error) {
+	runSearchBudgetScenario := func(t *testing.T, query string, searchQueries []string, maxPrice int, brands []string, recall map[string][]domain.ProductCard, reservedRaw string) (reactRunResult, string, string, []string, error) {
 		t.Helper()
 		r, base, run, _ := rerankInputFixture(t)
 		spy := &answerGuardRecallSpy{readToolSpy: base, brands: brands, recall: recall}
@@ -430,6 +433,7 @@ func TestReactFinalReservedProtocolTolerance(t *testing.T) {
 			if steps <= len(searchQueries) {
 				args := map[string]any{
 					"query":                searchQueries[steps-1],
+					"max_price":            maxPrice,
 					"rerank_model_enabled": false,
 					"llm_filter_enabled":   false,
 				}
@@ -480,7 +484,7 @@ func TestReactFinalReservedProtocolTolerance(t *testing.T) {
 
 	t.Run("missing_final_tag_chinese_prose_with_item_filter", func(t *testing.T) {
 		res, text, content, cards, err := runSearchBudgetScenario(
-			t, "推荐500元以内的裤子", pantsQueries, nil, baseRecall,
+			t, "推荐500元以内的裤子", pantsQueries, 500, nil, baseRecall,
 			`根据已查到的商品，为你推荐这款直筒休闲裤，通勤百搭。<item>p_ok</item><item>p_forged</item>`,
 		)
 		if err != nil {
@@ -500,7 +504,7 @@ func TestReactFinalReservedProtocolTolerance(t *testing.T) {
 
 	t.Run("unclosed_final_tag_chinese_prose_with_item_filter", func(t *testing.T) {
 		res, text, content, cards, err := runSearchBudgetScenario(
-			t, "推荐500元以内的裤子", pantsQueries, nil, baseRecall,
+			t, "推荐500元以内的裤子", pantsQueries, 500, nil, baseRecall,
 			`<final>为您精选这款宽松休闲裤，面料透气。<item>p_ok2</item><item>p_forged</item>`,
 		)
 		if err != nil {
@@ -529,7 +533,7 @@ func TestReactFinalReservedProtocolTolerance(t *testing.T) {
 			},
 		}
 		res, text, content, cards, err := runSearchBudgetScenario(
-			t, "推荐6000元以内的手机，不要苹果", []string{"手机", "华为 手机", "小米 手机", "安卓 手机"}, []string{"Apple 苹果", "Huawei 华为", "Xiaomi 小米"}, phoneRecall,
+			t, "推荐6000元以内的手机，不要苹果", []string{"手机", "华为 手机", "小米 手机", "安卓 手机"}, 6000, []string{"Apple 苹果", "Huawei 华为", "Xiaomi 小米"}, phoneRecall,
 			`避开苹果后推荐华为手机，续航和拍照均衡。<item>p_huawei</item><item>p_apple</item>`,
 		)
 		if err != nil {
@@ -545,7 +549,7 @@ func TestReactFinalReservedProtocolTolerance(t *testing.T) {
 
 	t.Run("tool_call_json_still_returns_final_protocol_error", func(t *testing.T) {
 		_, _, _, _, err := runSearchBudgetScenario(
-			t, "推荐500元以内的裤子", pantsQueries, nil, baseRecall,
+			t, "推荐500元以内的裤子", pantsQueries, 500, nil, baseRecall,
 			`{"type":"tool_call","tool":"search_products","arguments":{"query":"运动裤"}}`,
 		)
 		if err == nil || generationCode(err) != "final_protocol_error" {
@@ -555,7 +559,7 @@ func TestReactFinalReservedProtocolTolerance(t *testing.T) {
 
 	t.Run("skill_call_json_still_returns_final_protocol_error", func(t *testing.T) {
 		_, _, _, _, err := runSearchBudgetScenario(
-			t, "推荐500元以内的裤子", pantsQueries, nil, baseRecall,
+			t, "推荐500元以内的裤子", pantsQueries, 500, nil, baseRecall,
 			`{"type":"skill_call","skill":"open_cart"}`,
 		)
 		if err == nil || generationCode(err) != "final_protocol_error" {
@@ -565,11 +569,39 @@ func TestReactFinalReservedProtocolTolerance(t *testing.T) {
 
 	t.Run("empty_output_still_returns_final_protocol_error", func(t *testing.T) {
 		_, _, _, _, err := runSearchBudgetScenario(
-			t, "推荐500元以内的裤子", pantsQueries, nil, baseRecall,
+			t, "推荐500元以内的裤子", pantsQueries, 500, nil, baseRecall,
 			"   \n\t  ",
 		)
 		if err == nil || generationCode(err) != "final_protocol_error" {
 			t.Fatalf("expected final_protocol_error, got %v", err)
 		}
 	})
+}
+
+func TestReactPriceFilterRevokesPreviouslyAllowedCard(t *testing.T) {
+	r, s, run, _ := rerankInputFixture(t)
+	s.products = []domain.ProductCard{{ProductID: "p_over", Name: "轻便运动鞋", Price: "500.01"}}
+	steps := 0
+	r.llm.http.Transport = writeToolRoundTripper(func(*http.Request) (*http.Response, error) {
+		steps++
+		switch steps {
+		case 1:
+			return readModelResponse(answerSearchCall("运动鞋")), nil
+		case 2:
+			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"轻便运动鞋","max_price":500,"rerank_model_enabled":false,"llm_filter_enabled":false}}`), nil
+		default:
+			return readModelResponse("<final>这次没找到符合预算的运动鞋。<item>p_over</item></final>"), nil
+		}
+	})
+	result, err := r.runReactAgent(t.Context(), run, readToolPlan(toolSearchProducts), "想看看轻便运动鞋", nil, func(e domain.SSEEvent) error {
+		if e.Part != nil && e.Part.Type == "product_card" {
+			t.Fatal("attached price-filtered product", e.Part)
+		}
+		return nil
+	})
+	if err != nil || steps != 3 || len(result.Observations) != 2 ||
+		!slices.Equal(result.Observations[0].ProductIDs, []string{"p_over"}) ||
+		result.Observations[1].Result["result_kind"] != "hard_constraints_no_match" || len(result.ProductIDs) != 0 {
+		t.Fatal(err, steps, result)
+	}
 }

@@ -266,7 +266,8 @@ search_products 参数示例：
 - 库存或存在性询问不表示排除。
 - 结合本轮和近期原始用户消息理解明确排除、软偏好、取消和改口。每次 search_products 只把当前仍生效的排除填入 negative 的 brands、terms、categories 或 features。用户取消排除或重新考虑时省略该项。助手历史、示例和生成摘要不能作为用户偏好。
 - 购买偏好不限制独立在售查证；推荐候选/筛选为空不证明全库不存在。以当前 presence 证据区分有货、缺货、下架、范围内未匹配和故障。
-- query 只写正向商品关键词，不要把“不要/不买/排除/非”等否定词塞进 query。
+- 结合本轮和近期原始用户消息理解仍生效的单品预算上下限、预算修改及弹性。明确价格边界填入 search_products 的 min_price、max_price（单位为元），例如“预算3000以内”传 max_price: 3000，“1000到2000元”传 min_price: 1000、max_price: 2000。每次检索使用修正后的边界，取消预算或换购无预算限制的商品时省略对应参数。弹性预算用于比较，只对明确边界填参数。价格过滤后无候选时，如实说明本次检索未找到符合预算的商品，不得放宽边界或推荐超预算商品。
+- query 只写正向商品关键词；排除项和明确价格边界使用对应参数。
 - 软偏好可用于排序和比较，疑问、转述或未满足的条件不能当作硬排除。用户仅变更偏好时，可结合对话自然确认，或在需要推荐时继续检索。仅当工具 negative_applied=true 时才说明本次找回的候选被排除。
 - 用户明确需要的品牌、属性、型号或类目可以写入 constraints。
 
@@ -303,7 +304,7 @@ const DefaultNonGuideFinalOutputRulesPrompt = `- 非导购服务结果如果需�
 const DefaultToolProtocolPrompt = `你正在一个 ReAct 工具循环中工作。每一步只能输出一种协议内容，不能输出隐藏推理。
 
 可用工具：
-1. search_products：搜索商品。参数 {"query":"用户需求或商品关键词","limit":5}
+1. search_products：搜索商品。参数 {"query":"正向商品关键词","limit":5}，min_price / max_price 为可选的单品价格边界（元）。
 2. search_knowledge：搜索知识库资料。参数 {"query":"需要查证的问题","limit":3}
 3. get_cart：读取当前用户购物车。参数 {}
 4. add_cart_item：加入购物车。参数 {"product_id":"商品ID","sku_id":"SKU ID，可为空","quantity":1}
@@ -385,7 +386,7 @@ const DefaultIntentToolPolicyPrompt = `{
     "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
-    "focus": ["先按品类、预算、场景、人群和硬属性收敛 query。", "search_products 是主工具，必要时用 search_knowledge 补充选购依据。"]
+    "focus": ["先按品类、场景、人群和硬属性收敛 query，明确预算用价格参数。", "search_products 是主工具，必要时用 search_knowledge 补充选购依据。"]
   },
   "category_shop_complex": {
     "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
@@ -598,10 +599,10 @@ func DefaultConfigs(envAPIKey string) []domain.AppConfig {
 		{ConfigKey: "retrieval.product.ok.max_results", ConfigValue: "10", ValueType: "int", Description: "商品检索相关结果最多进入 Agent 的数量", Domain: "rag"},
 		{ConfigKey: "retrieval.product.rerank.enabled", ConfigValue: "true", ValueType: "bool", Description: "是否启用商品候选显式重排；在小模型过滤前按 query/品牌/品类/约束排序", Domain: "rag"},
 		{ConfigKey: "retrieval.product.rerank.model_enabled", ConfigValue: "true", ValueType: "bool", Description: "是否调用专用重排模型重排商品候选", Domain: "rag"},
-		{ConfigKey: "retrieval.product.rerank.extraction.enabled", ConfigValue: "true", ValueType: "bool", Description: "长重排输入来源片段提取；复用 memory_retrieval 角色", Domain: "rag"},
+		{ConfigKey: "retrieval.product.rerank.extraction.enabled", ConfigValue: "true", ValueType: "bool", Description: "超长商品详情的来源片段提取；复用 memory_retrieval 角色", Domain: "rag"},
 		{ConfigKey: "retrieval.product.rerank.extraction.input_tokens", ConfigValue: "48000", ValueType: "int", Description: "单次提取完整请求含输出预留和余量的资源上限，另受模型已验证额度约束", Domain: "rag"},
-		{ConfigKey: "retrieval.product.rerank.extraction.max_calls", ConfigValue: "24", ValueType: "int", Description: "每次商品搜索长输入提取/合并/复核总调用上限", Domain: "rag"},
-		{ConfigKey: "retrieval.product.rerank.extraction.timeout_ms", ConfigValue: "25000", ValueType: "int", Description: "每次搜索长输入处理总时限毫秒", Domain: "rag"},
+		{ConfigKey: "retrieval.product.rerank.extraction.max_calls", ConfigValue: "24", ValueType: "int", Description: "每次商品搜索的商品详情片段提取调用上限", Domain: "rag"},
+		{ConfigKey: "retrieval.product.rerank.extraction.timeout_ms", ConfigValue: "25000", ValueType: "int", Description: "每次搜索的商品详情片段提取总时限（毫秒）", Domain: "rag"},
 		{ConfigKey: "retrieval.product.rerank.fallback_rule_enabled", ConfigValue: "true", ValueType: "bool", Description: "专用重排模型失败时是否回退规则重排", Domain: "rag"},
 		{ConfigKey: "retrieval.product.rerank.base_url", ConfigValue: "https://dashscope.aliyuncs.com", ValueType: "string", Description: "商品重排 DashScope 原生 Base URL", Domain: "rag"},
 		{ConfigKey: "retrieval.product.rerank.model", ConfigValue: "qwen3-vl-rerank", ValueType: "string", Description: "商品候选专用重排模型", Domain: "rag"},
