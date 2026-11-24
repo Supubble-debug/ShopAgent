@@ -2258,6 +2258,68 @@ func (s *MySQLStore) reserveOrderStock(ctx context.Context, tx *sql.Tx, productI
 	return err == nil && affected > 0
 }
 
+// restoreOrderStockTx returns the stock reserved by a checkout for one order.
+// Callers must have already won the order's pending_payment -> canceled/closed
+// transition in the same transaction; this function itself does not check or
+// change order status, so it must never be called from a retry path that did
+// not observe RowsAffected()==1 for that transition.
+func (s *MySQLStore) restoreOrderStockTx(ctx context.Context, tx *sql.Tx, orderID string, now time.Time) bool {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT product_id, sku_id, quantity
+		FROM order_items
+		WHERE order_id = ?
+		ORDER BY product_id, sku_id
+	`, orderID)
+	if err != nil {
+		return false
+	}
+	type orderStock struct {
+		productID string
+		skuID     string
+		quantity  int
+	}
+	items := []orderStock{}
+	for rows.Next() {
+		var item orderStock
+		if err := rows.Scan(&item.productID, &item.skuID, &item.quantity); err != nil {
+			rows.Close()
+			return false
+		}
+		items = append(items, item)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return false
+	}
+	for _, item := range items {
+		if item.quantity <= 0 {
+			continue
+		}
+		if item.skuID != "" {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE product_skus
+				SET stock_quantity = stock_quantity + ?,
+					stock_status = CASE WHEN stock_quantity + ? > 0 AND stock_status = 'out_of_stock' THEN 'in_stock' ELSE stock_status END,
+					updated_at = ?
+				WHERE product_id = ? AND sku_id = ?
+			`, item.quantity, item.quantity, now, item.productID, item.skuID); err != nil {
+				return false
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE products
+			SET stock_quantity = stock_quantity + ?,
+				stock_status = CASE WHEN stock_quantity + ? > 0 AND stock_status = 'out_of_stock' THEN 'in_stock' ELSE stock_status END,
+				updated_at = ?
+			WHERE product_id = ?
+		`, item.quantity, item.quantity, now, item.productID); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *MySQLStore) ListUserOrders(ctx context.Context, accountID string) []domain.Order {
 	// 查询订单前先收敛超时待支付订单，保证列表看到的是最新业务状态。
 	s.ExpirePendingOrders(ctx)
@@ -2384,8 +2446,24 @@ func (s *MySQLStore) ExpirePendingOrders(ctx context.Context) int {
 	if err != nil {
 		return 0
 	}
+	closed := 0
 	for _, o := range expired {
-		if _, err = tx.ExecContext(ctx, `UPDATE orders SET status='closed_timeout',closed_at=?,cancel_reason='支付超时自动关闭',updated_at=? WHERE order_id=?`, now, now, o.id); err != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE orders SET status='closed_timeout',closed_at=?,cancel_reason='支付超时自动关闭',updated_at=? WHERE order_id=? AND status='pending_payment'`, now, now, o.id)
+		if err != nil {
+			return 0
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return 0
+		}
+		if affected != 1 {
+			// Another transaction already closed this order; do not restore its
+			// stock a second time.
+			continue
+		}
+		// The status condition plus RowsAffected()==1 makes the stock restore
+		// exactly-once even if expiry is triggered repeatedly or concurrently.
+		if !s.restoreOrderStockTx(ctx, tx, o.id, now) {
 			return 0
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE payments SET status='expired',updated_at=? WHERE order_id=? AND status='pending'`, now, o.id); err != nil {
@@ -2394,11 +2472,12 @@ func (s *MySQLStore) ExpirePendingOrders(ctx context.Context) int {
 		if err = releaseOrderCoupons(ctx, tx, o.account, o.id); err != nil {
 			return 0
 		}
+		closed++
 	}
 	if tx.Commit() != nil {
 		return 0
 	}
-	return len(expired)
+	return closed
 }
 
 func (s *MySQLStore) UpdateOrderStatus(ctx context.Context, merchantID string, orderID string, status string) (domain.Order, bool) {

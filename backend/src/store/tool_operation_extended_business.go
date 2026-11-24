@@ -64,14 +64,25 @@ func (s *MySQLStore) cancelOrderTx(ctx context.Context, tx *sql.Tx, accountID, o
 	if deadline.Valid && now.After(deadline.Time) {
 		return domain.Order{}, false
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE orders SET status='canceled',closed_at=?,cancel_reason=?,updated_at=? WHERE order_id=? AND account_id=? AND status='pending_payment'`, now, reason, now, orderID, accountID); err != nil {
-		return domain.Order{}, false
-	}
-	result, err := tx.ExecContext(ctx, `UPDATE payments SET status='failed',updated_at=? WHERE order_id=? AND account_id=? AND status='pending'`, now, orderID, accountID)
+	result, err := tx.ExecContext(ctx, `UPDATE orders SET status='canceled',closed_at=?,cancel_reason=?,updated_at=? WHERE order_id=? AND account_id=? AND status='pending_payment'`, now, reason, now, orderID, accountID)
 	if err != nil {
 		return domain.Order{}, false
 	}
 	n, err := result.RowsAffected()
+	if err != nil || n != 1 {
+		return domain.Order{}, false
+	}
+	// Stock is restored only after this transaction has claimed the order's
+	// pending_payment -> canceled transition. A repeated cancellation sees a
+	// non-pending status above (or affected 0 here) and never adds stock again.
+	if !s.restoreOrderStockTx(ctx, tx, orderID, now) {
+		return domain.Order{}, false
+	}
+	result, err = tx.ExecContext(ctx, `UPDATE payments SET status='failed',updated_at=? WHERE order_id=? AND account_id=? AND status='pending'`, now, orderID, accountID)
+	if err != nil {
+		return domain.Order{}, false
+	}
+	n, err = result.RowsAffected()
 	if err != nil || n != 1 {
 		return domain.Order{}, false
 	}
