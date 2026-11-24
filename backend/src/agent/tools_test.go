@@ -17,19 +17,6 @@ func TestProductIDSetFromTextExtractsLiteralIDs(t *testing.T) {
 	}
 }
 
-func TestProductIDsFromTextKeepsFirstOccurrenceOrder(t *testing.T) {
-	got := productIDsFromText("先看 p_mouse_001，再把 p_beauty_019 加购，别重复 p_mouse_001")
-	want := []string{"p_mouse_001", "p_beauty_019"}
-	if len(got) != len(want) {
-		t.Fatalf("productIDsFromText len = %d, want %d: %v", len(got), len(want), got)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("productIDsFromText[%d] = %s, want %s: %v", i, got[i], want[i], got)
-		}
-	}
-}
-
 func TestToolAddCartItemRejectsUnallowedProductID(t *testing.T) {
 	runtime := &Runtime{}
 	raw, _ := json.Marshal(map[string]any{
@@ -92,15 +79,5 @@ func TestNormalizeImageToolSourceExtractsFileIDFromAPIURL(t *testing.T) {
 				t.Fatalf("imageURL = %q, want empty after file_id extraction", imageURL)
 			}
 		})
-	}
-}
-
-func TestCartProductNameReturnsDisplayName(t *testing.T) {
-	cart := &domain.Cart{Items: []domain.CartItem{
-		{ProductID: "p_beauty_019", Name: "兰蔻清滢柔肤水大粉水保湿舒缓干性肌肤柔润爽肤水400ml"},
-	}}
-	got := cartProductName(cart, "p_beauty_019")
-	if got != "兰蔻清滢柔肤水大粉水保湿舒缓干性肌肤柔润爽肤水400ml" {
-		t.Fatalf("cartProductName = %q", got)
 	}
 }

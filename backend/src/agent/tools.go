@@ -94,7 +94,6 @@ type toolExecutionContext struct {
 	// Server-only retry metadata; never populated from model/business arguments.
 	OperationID             string
 	ActionRef               string
-	ExpectedAddQuantity     *int
 	TrustedDocumentTitle    string
 	KnowledgeBudget         *rag.EvidenceBudget
 	AllowedAddProductIDs    map[string]bool
@@ -208,19 +207,6 @@ func productIDSetFromText(text string) map[string]bool {
 	return ids
 }
 
-func productIDsFromText(text string) []string {
-	seen := make(map[string]bool)
-	ids := make([]string, 0)
-	for _, id := range productIDPattern.FindAllString(text, -1) {
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		ids = append(ids, id)
-	}
-	return ids
-}
-
 func addProductIDsToSet(set map[string]bool, ids ...string) {
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
@@ -231,7 +217,7 @@ func addProductIDsToSet(set map[string]bool, ids ...string) {
 }
 
 func (r *Runtime) executeTool(ctx context.Context, run domain.AgentRun, call reactAction, execCtx toolExecutionContext) toolObservation {
-	ctx = context.WithValue(ctx, toolOperationContextKey{}, toolOperationScope{AccountID: run.AccountID, RunID: run.RunID, OperationID: execCtx.OperationID, ActionRef: call.ActionRef, ExpectedAddQuantity: execCtx.ExpectedAddQuantity})
+	ctx = context.WithValue(ctx, toolOperationContextKey{}, toolOperationScope{AccountID: run.AccountID, RunID: run.RunID, OperationID: execCtx.OperationID, ActionRef: call.ActionRef})
 	if execCtx.ActionRef != "" {
 		scope := ctx.Value(toolOperationContextKey{}).(toolOperationScope)
 		scope.ActionRef = execCtx.ActionRef
@@ -588,11 +574,8 @@ func (r *Runtime) toolAddCartItem(ctx context.Context, accountID string, raw jso
 	if err != nil {
 		return argumentFailure(toolAddCartItem, err)
 	}
-	if scope, ok := ctx.Value(toolOperationContextKey{}).(toolOperationScope); ok && scope.AccountID == accountID && scope.ExpectedAddQuantity != nil && *args.Quantity != *scope.ExpectedAddQuantity {
-		return argumentFailure(toolAddCartItem, &toolArgumentError{Code: "quantity_mismatch", Field: "quantity", Reason: fmt.Sprintf("本轮用户明确要求新增 %d 件，请按该数量重新调用；这是新增件数，不是购物车最终总数", *scope.ExpectedAddQuantity)})
-	}
 	if !allowedProductIDs[args.ProductID] {
-		return toolObservation{Tool: toolAddCartItem, Message: "当前轮没有明确可加购的商品 ID；禁止根据购物车内容、列表位置或猜测的 product_id 加购，请先让用户明确要加购哪个商品"}
+		return toolObservation{Tool: toolAddCartItem, Message: "该商品 ID 缺少可信加购来源。请先核对当前用户原文、近期真实展示的商品卡或本轮相关搜索结果；仍不明确时请用户确认。"}
 	}
 	return r.executeCoreWrite(ctx, accountID, toolAddCartItem, args)
 }

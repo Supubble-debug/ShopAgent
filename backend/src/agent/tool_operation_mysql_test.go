@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -224,11 +225,11 @@ func TestCoreOperationReactTraceAndModelMySQL(t *testing.T) {
 	}
 }
 
-func TestCoreOperationFastReplayAndWaitingTraceMySQL(t *testing.T) {
+func TestCoreOperationReactReplayAndWaitingTraceMySQL(t *testing.T) {
 	db, r, run := operationAgentFixture(t)
 	ctx := context.Background()
 	s := store.NewMySQLStore(db)
-	// Hold the unique execution claim without committing; the shortcut must report
+	// Hold the unique execution claim without committing; ReAct must report
 	// waiting, persist its trace even when its request deadline expires, then recover.
 	op, err := s.PrepareToolOperation(ctx, run.AccountID, run.RunID, "", domain.ToolWriteRequest{Tool: toolAddCartItem, ProductID: "p_mouse_001", Quantity: 1})
 	if err != nil {
@@ -242,10 +243,29 @@ func TestCoreOperationFastReplayAndWaitingTraceMySQL(t *testing.T) {
 	if _, err = tx.Exec(`INSERT INTO agent_tool_operation_results(account_id,operation_id,result_version) VALUES(?,?,0)`, run.AccountID, op.OperationID); err != nil {
 		t.Fatal(err)
 	}
+	r.llm = NewLLMClient(ModelConfig{APIKey: "local-test", BaseURL: "http://model.invalid"})
+	invoke := func(callCtx context.Context, intent, query, tool string) (reactRunResult, error) {
+		step := 0
+		r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
+			step++
+			if err := req.Context().Err(); err != nil {
+				return nil, err
+			}
+			if step == 1 {
+				args := "{}"
+				if tool == toolAddCartItem {
+					args = `{"product_id":"p_mouse_001"}`
+				}
+				return readModelResponse(fmt.Sprintf(`{"type":"tool_call","tool":%q,"arguments":%s}`, tool, args)), nil
+			}
+			return readModelResponse("<final>已根据结果处理。</final>"), nil
+		})
+		return r.runReactAgent(callCtx, run, runPlan{Route: "non_guide", Intent: intent}, query, nil, func(domain.SSEEvent) error { return nil })
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	waiting, _, err := r.runNonGuideAction(waitCtx, run, runPlan{Route: "non_guide", Intent: "cart_service"}, "把 p_mouse_001 加入购物车", func(domain.SSEEvent) error { return nil })
+	waiting, err := invoke(waitCtx, "cart_service", "把 p_mouse_001 加入购物车", toolAddCartItem)
 	cancel()
-	if err != nil || len(waiting.Observations) != 1 {
+	if (err != nil && !errors.Is(err, context.DeadlineExceeded)) || len(waiting.Observations) != 1 {
 		t.Fatal(waiting, err)
 	}
 	assertWriteArgumentError(t, waiting.Observations[0], "operation_waiting", "operation_id")
@@ -256,12 +276,12 @@ func TestCoreOperationFastReplayAndWaitingTraceMySQL(t *testing.T) {
 	if err = tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ intent, query string }{{"cart_service", "把 p_mouse_001 加入购物车"}, {"order_service", "结算购物车"}} {
+	for _, tc := range []struct{ intent, query, tool string }{{"cart_service", "把 p_mouse_001 加入购物车", toolAddCartItem}, {"order_service", "结算购物车", toolCheckout}} {
 		var first toolObservation
 		for i := 0; i < 2; i++ {
-			result, handled, err := r.runNonGuideAction(ctx, run, runPlan{Route: "non_guide", Intent: tc.intent}, tc.query, func(domain.SSEEvent) error { return nil })
-			if err != nil || !handled || len(result.Observations) != 1 || !result.Observations[0].OK {
-				t.Fatal(result, handled, err)
+			result, err := invoke(ctx, tc.intent, tc.query, tc.tool)
+			if err != nil || len(result.Observations) != 1 || !result.Observations[0].OK {
+				t.Fatal(result, err)
 			}
 			if i == 0 {
 				first = result.Observations[0]

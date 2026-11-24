@@ -77,23 +77,35 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 	// ReAct 决策阶段的上下文。system prompt 由基础回答规范、工具协议、子意图 prompt
 	// 和当前子意图允许的工具/skill 策略动态拼接；导购另附近期原始用户消息。
 	userPrompt := reactUserPrompt(query, plan)
-	if protectRecommendations {
-		if scope, ok := productUserScopeForRun(ctx, run); ok && validateProductUserSources(run, scope.Sources) == nil {
-			userPrompt += originalShoppingHistory(scope.Sources.History)
+	canAdd := r.toolAllowedForPlan(ctx, plan, toolAddCartItem)
+	current := currentActionQuery(query)
+	var sources domain.ProductUserSources
+	if scope, ok := productUserScopeForRun(ctx, run); ok {
+		current = ""
+		if validateProductUserSources(run, scope.Sources) == nil {
+			sources = scope.Sources
+			current = sources.Current.Content
 		}
+	} else if canAdd && run.AccountID != "" && run.SessionID != "" {
+		if persisted, err := r.productUserSources(ctx, run); err == nil {
+			sources = persisted
+			current = sources.Current.Content
+		}
+	}
+	if protectRecommendations {
+		userPrompt += originalShoppingHistory(sources.History)
+	}
+	// Only current original IDs and independently verified product cards seed write authorization.
+	explicitAddProductIDs := productIDSetFromText(current)
+	allowedAddProductIDs := maps.Clone(explicitAddProductIDs)
+	if canAdd {
+		userPrompt += r.displayedCartHistory(ctx, run, sources.History, allowedAddProductIDs)
 	}
 	messages := []ChatMessage{
 		{Role: "system", Content: r.reactSystemPromptForPlan(ctx, plan)},
 		{Role: "user", Content: userPrompt},
 	}
 
-	var expectedAddQuantity *int
-	if looksCartAdd(currentActionQuery(query)) {
-		quantity, explicit, err := cartAddQuantity(query)
-		if err == nil && explicit {
-			expectedAddQuantity = &quantity
-		}
-	}
 	documentTitle := explicitDocumentTitle(query)
 	if documentTitle != "" {
 		messages[0].Content += "\n本轮明确指定文档：《" + documentTitle + "》。必须先调用 search_knowledge(document_title=该标题)，所有事实仅来自其证据。不得查商品接口补参数，不得引用其他文档或历史回答。查不到/歧义/故障应按实际状态说明，不得假称已读文档。"
@@ -104,12 +116,8 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 	parseFailures := 0
 	searchProductCalls := 0
 	lastRecommendationQuery := ""
-	manageRecommendation := managesRecommendationSearch(plan) && !cartAddRequest(currentActionQuery(query))
+	manageRecommendation := managesRecommendationSearch(plan)
 	finalAction := reactAction{Type: "final"}
-	// The formatted query can contain historical raw recall and rejected IDs.
-	// Only the user's current explicit IDs seed tool authorization.
-	explicitAddProductIDs := productIDSetFromText(currentActionQuery(query))
-	allowedAddProductIDs := maps.Clone(explicitAddProductIDs)
 	knowledgeBudget := &rag.EvidenceBudget{}
 	convergence := newReadConvergence()
 	finalReason := ""
@@ -245,11 +253,6 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 			)
 			continue
 		}
-		if protectRecommendations && action.Tool == toolAddCartItem && !cartAddRequest(currentActionQuery(query)) {
-			messages = append(messages, ChatMessage{Role: "user", Content: "只有用户明确要求加购时才能执行加购。请根据当前证据回答。"})
-			continue
-		}
-
 		if documentTitle != "" && (action.Tool == toolSearchProducts || action.Tool == toolCheckProductStock) {
 			r.trace(ctx, run, "source_guard", "blocked_product_lookup", "", "ok", 0, "", map[string]any{"document_title": documentTitle})
 			messages = append(messages, ChatMessage{Role: "assistant", Content: stepOutput.RawOutput}, ChatMessage{Role: "user", Content: "本轮指定文档查证不能用商品接口补齐。请调用 search_knowledge 并携带 document_title；未取得目标依据时如实说明。"})
@@ -273,7 +276,6 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 		// 订单等后端能力，并统一返回 toolObservation。
 		observation := r.executeTool(ctx, run, action, toolExecutionContext{
 			AllowedAddProductIDs:    allowedAddProductIDs,
-			ExpectedAddQuantity:     expectedAddQuantity,
 			TrustedDocumentTitle:    documentTitle,
 			KnowledgeBudget:         knowledgeBudget,
 			Attachments:             attachments,
@@ -305,7 +307,7 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 			// 只有相关性通过的商品 ID 才进入最终允许挂品列表。
 			// 后续 <item> 过滤器会用这个白名单拦截模型编造或弱相关商品。
 			result.ProductIDs = appendUnique(result.ProductIDs, observation.ProductIDs...)
-			if action.Tool == toolSearchProducts {
+			if action.Tool == toolSearchProducts && observation.OK && observation.RelevanceStatus == relevanceOK {
 				addProductIDsToSet(allowedAddProductIDs, observation.ProductIDs...)
 			}
 		}
@@ -360,7 +362,7 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 				return result, err
 			}
 		}
-		if err := emitCartSavingsBlocks(run.RunID, observation, &result, emit); err != nil {
+		if err := emitCartSavingsBlocks(run.RunID, observation, emit); err != nil {
 			return result, err
 		}
 

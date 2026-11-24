@@ -22,7 +22,7 @@ import (
 )
 
 func TestGenerationRuntimeHTTPMySQL(t *testing.T) {
-	for _, scenario := range []string{"normal", "timeout", "read_error", "premature_eof", "unclosed_final", "protocol_error", "empty", "filtered_empty", "disabled", "cancel", "disconnect", "aux_failure", "no_answer", "recovery", "finish_only", "upstream_http", "fixed_action", "writer_failure", "terminal_write_failure", "cancel_disconnect"} {
+	for _, scenario := range []string{"normal", "timeout", "read_error", "premature_eof", "unclosed_final", "protocol_error", "empty", "filtered_empty", "disabled", "cancel", "disconnect", "aux_failure", "no_answer", "recovery", "finish_only", "upstream_http", "cart_clarification", "writer_failure", "terminal_write_failure", "cancel_disconnect"} {
 		t.Run(scenario, func(t *testing.T) {
 			db := ragtest.Open(t)
 			st := store.NewMySQLStore(db)
@@ -70,7 +70,7 @@ func TestGenerationRuntimeHTTPMySQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			question := "查询资料参数"
-			if scenario == "fixed_action" {
+			if scenario == "cart_clarification" {
 				question = "加购"
 			}
 			msg, _, err := st.CreateUserMessage(ctx, domain.UserMessage{AccountID: "acct_user_001", SessionID: session.SessionID, ClientMessageID: scenario, Content: question})
@@ -151,8 +151,6 @@ func TestGenerationRuntimeHTTPMySQL(t *testing.T) {
 			case "cancel", "cancel_disconnect":
 				want = "partial"
 				life = domain.RunStatusCanceled
-			case "fixed_action":
-				want = "not_attempted"
 			case "writer_failure":
 				want = "fallback"
 			}
@@ -162,6 +160,10 @@ func TestGenerationRuntimeHTTPMySQL(t *testing.T) {
 			}
 			if g.GenerationStatus != want || saved.Status != life || g.AnswerQuality != quality {
 				t.Fatalf("want %s/%s got %+v", life, want, saved)
+			}
+			if scenario == "cart_clarification" &&
+				(saved.Content != "请确认要加入购物车的商品。" || len(saved.Blocks) != 0 || g.TerminationReason != "final_complete") {
+				t.Fatalf("expected ReAct clarification without a cart write: %+v", saved)
 			}
 			if want == "partial" && (!strings.Contains(saved.Content, "正文") || strings.Contains(saved.Content, "回答服务暂时异常") || !g.HadPartialOutput) {
 				t.Fatalf("partial lost/mixed: %+v", saved)

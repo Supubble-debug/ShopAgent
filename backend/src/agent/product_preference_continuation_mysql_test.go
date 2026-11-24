@@ -54,6 +54,7 @@ func TestModelDrivenProductPreferenceRuntimeMySQL(t *testing.T) {
 	var negativeBrands []string
 	var budgetSource, scenarioQuote string
 	var maxPrice int
+	var addTurn bool
 	r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -79,6 +80,18 @@ func TestModelDrivenProductPreferenceRuntimeMySQL(t *testing.T) {
 		}
 		if in.Stream {
 			last := in.Messages[len(in.Messages)-1].Content
+			if addTurn {
+				if strings.HasPrefix(last, observationPrefix) {
+					if !strings.Contains(last, `"ok":true`) {
+						t.Error("add observation missing", last)
+					}
+					return readModelResponse("<final>已把第二款加入购物车。</final>"), nil
+				}
+				if !strings.Contains(last, `"position":2,"product_id":"p_choice_nova_alt"`) {
+					t.Error("missing verified historical product order", last)
+				}
+				return readModelResponse(`{"type":"tool_call","tool":"add_cart_item","arguments":{"product_id":"p_choice_nova_alt","sku_id":"sku_p_choice_nova_alt"}}`), nil
+			}
 			if strings.HasPrefix(last, observationPrefix) && strings.Contains(last, `"tool":"check_product_stock"`) {
 				if !strings.Contains(last, `"availability":"in_stock"`) || !strings.Contains(last, "p_choice_iphone") {
 					t.Error("stock observation did not contain the requested in-stock iPhone", last)
@@ -114,6 +127,9 @@ func TestModelDrivenProductPreferenceRuntimeMySQL(t *testing.T) {
 			value, _ := json.Marshal(map[string]any{"relevant_product_ids": finalIDs})
 			return memoryHTTPResponse(string(value)), nil
 		}
+		if addTurn {
+			return memoryHTTPResponse(`{"route":"non_guide","intent":"cart_service","has_relevant_memory":false}`), nil
+		}
 		return memoryHTTPResponse(`{"route":"guide","intent":"category_shop_complex","level":"P4","secondary_level":"P4C","has_relevant_memory":false}`), nil
 	})
 
@@ -127,6 +143,7 @@ func TestModelDrivenProductPreferenceRuntimeMySQL(t *testing.T) {
 		t.Helper()
 		mu.Lock()
 		recallQuery, finalIDs, inputs = query, ids, nil
+		addTurn = text == "把第二款加购"
 		budgetSource, scenarioQuote, maxPrice = inheritedBudget, scenario, cap
 		negativeBrands = nil
 		if negative != "" {

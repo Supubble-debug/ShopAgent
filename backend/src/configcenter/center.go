@@ -28,7 +28,7 @@ const DefaultRoutePrompt = `你是电商前置意图路由器。根据当前用�
 2. guide：兜底原则，无法明确判定时归 guide。
 
 non_guide 强信号：
-- 加入购物车、修改购物车、删除购物车、查看购物车、确认下单。
+- 明确要求加购（如“把第二款加两件”）、修改购物车、删除购物车、查看购物车或结算下单。浏览、比较或提及历史动作不代表用户授权写入。
 - 优惠券、红包、会员权益、返利、领券、卡券、活动兑换。
 - 价格提醒、降价提醒、到价提醒。
 - 页面跳转、平台功能入口、购物车查看、订单、物流、催发货、评价查询、取件码、复购、退货退款、改地址、发票、投诉。
@@ -270,6 +270,7 @@ search_products 参数示例：
 - query 只写正向商品关键词；排除项和明确价格边界使用对应参数。
 - 软偏好可用于排序和比较，疑问、转述或未满足的条件不能当作硬排除。用户仅变更偏好时，可结合对话自然确认，或在需要推荐时继续检索。仅当工具 negative_applied=true 时才说明本次找回的候选被排除。
 - 用户明确需要的品牌、属性、型号或类目可以写入 constraints。
+- 只有本轮用户明确要求加购或结算时，才调用 add_cart_item 或 checkout。仅浏览、比较、询问或提及历史操作时不得写入。用用户明确给出的 ID、近期真实展示的商品卡或本轮相关商品结果确认加购目标。商品、规格有歧义或缺少可信 ID 时，先用 search_products 核实或简短澄清。quantity 填本次新增件数，成功以工具结果为准。
 
 2. Skill 调用：
 {
@@ -345,7 +346,7 @@ Skill 调用：
 规则：
 - 商品推荐、商品对比、商品详情、价格、卖点或风险使用 search_products。具体现货和在售查证使用 check_product_stock。
 - 平台规则、选购知识、材料解释、售后边界，必要时调用 search_knowledge。
-- 加购前必须有明确 product_id；如果用户只说“第一个/刚才那个”，先根据已有 observation 判断，不能判断则重新 search_products 或 final 澄清。
+- 只有本轮用户明确要求加购或结算时，才调用 add_cart_item 或 checkout。仅浏览、比较、询问或提及历史操作时不得写入。用用户明确给出的 ID、近期真实展示的商品卡或本轮相关商品结果确认加购目标。商品、规格有歧义或缺少可信 ID 时，先用 search_products 核实或简短澄清。quantity 填本次新增件数，成功以工具结果为准。
 - 修改/删除购物车前必须有 cart_item_id；如果用户按序号描述，先调用 get_cart。
 - checkout 前建议先调用 get_cart，确认存在选中商品。
 - 不要伪造商品 ID、购物车项 ID、价格、库存、优惠或订单。
@@ -413,16 +414,16 @@ const DefaultIntentToolPolicyPrompt = `{
     "focus": ["非导购兜底策略，只用于二级分类失败；优先用只读工具获取真实状态。", "不要用固定模板回答可查询的订单、优惠、购物车或售后问题。"]
   },
   "cart_service": {
-    "tools": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "preview_discount", "checkout", "list_coupons", "list_user_coupons", "claim_coupon"],
+    "tools": ["search_products", "get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "preview_discount", "checkout", "list_coupons", "list_user_coupons", "claim_coupon"],
     "skills": ["navigate_cart"],
-    "disabled": ["search_products", "search_image_products", "search_knowledge"],
-    "focus": ["购物车域处理查看、加购、删除、改数量、选中状态、优惠试算、购物车页面入口，以及只结算购物车中部分商品。", "加购必须有明确真实 product_id；如果用户说第一个/刚才那个，优先使用相关历史商品里的 item_id/product_id。", "修改、删除或按购物车范围结算前必须有 cart_item_id；如果用户按序号、位置或商品名描述，先调用 get_cart。", "局部结算固定流程：get_cart -> 定位目标 cart_item_id -> 目标项 selected=true -> 非目标项 selected=false -> checkout。", "“第一件/第一个”按 get_cart 返回顺序取第 1 项；“前两件”取第 1-2 项；“最后一件”取最后 1 项；商品名按 name 模糊匹配，不唯一时先澄清。", "只有泛化结算/提交订单才属于 order_service；只要用户指定购物车里的某几件，就必须留在 cart_service 完成选中态调整后再 checkout。", "如果用户只想打开页面才调用 navigate_cart。", "购物车优惠、应付金额、凑单前先调用 preview_discount。加购后必须说明工具返回的 savings 可领券建议；未领券只提醒，用户明确要求后再领取。"]
+    "disabled": ["search_image_products", "search_knowledge"],
+    "focus": ["购物车域处理查看、加购、删除、改数量、选中状态、优惠试算、购物车页面入口，以及只结算购物车中部分商品。", "加购须定位可信商品 ID；“第二款/刚才那台”按近期真实展示的商品卡识别，型号明确但缺少 ID 时先调用 search_products。", "修改、删除或按购物车范围结算前必须有 cart_item_id；如果用户按序号、位置或商品名描述，先调用 get_cart。", "局部结算固定流程：get_cart -> 定位目标 cart_item_id -> 目标项 selected=true -> 非目标项 selected=false -> checkout。", "“第一件/第一个”按 get_cart 返回顺序取第 1 项；“前两件”取第 1-2 项；“最后一件”取最后 1 项；商品名按 name 模糊匹配，不唯一时先澄清。", "只有泛化结算/提交订单才属于 order_service；只要用户指定购物车里的某几件，就必须留在 cart_service 完成选中态调整后再 checkout。", "如果用户只想打开页面才调用 navigate_cart。", "购物车优惠、应付金额、凑单前先调用 preview_discount。加购后必须说明工具返回的 savings 可领券建议；未领券只提醒，用户明确要求后再领取。"]
   },
   "order_service": {
     "tools": ["get_cart", "preview_discount", "checkout", "list_orders", "get_order", "pay_order", "cancel_order", "confirm_receipt", "search_knowledge"],
     "skills": ["navigate_orders", "order_help"],
     "disabled": ["search_products", "search_image_products", "add_cart_item", "update_cart_item", "delete_cart_item"],
-    "focus": ["结算/提交订单/确认下单属于订单创建动作，必须调用 checkout；不要只跳转购物车页面。", "checkout 前先调用 get_cart 或 preview_discount，确认存在选中商品和应付金额。", "订单/物流先调用 list_orders 或 get_order 读取真实状态。", "pay_order、cancel_order、confirm_receipt 必须有明确 order_id；缺少时先 list_orders 定位。", "订单规则、物流说明、复购边界可调用 search_knowledge。"]
+    "focus": ["用户明确要求结算/提交订单/确认下单时调用 checkout；结算咨询只读取必要信息。", "checkout 前先调用 get_cart 或 preview_discount，确认存在选中商品和应付金额。", "订单/物流先调用 list_orders 或 get_order 读取真实状态。", "pay_order、cancel_order、confirm_receipt 必须有明确 order_id；缺少时先 list_orders 定位。", "订单规则、物流说明、复购边界可调用 search_knowledge。"]
   },
   "coupon_service": {
     "tools": ["list_coupons", "list_user_coupons", "claim_coupon", "list_promotions", "preview_discount"],
@@ -485,7 +486,7 @@ var defaultIntentPrompts = map[string]string{
 	"open_explore":           "当前导购意图是 P6/open_explore：用户有潜在购买意图但没有明确品类。先把风格/IP/美学描述收敛为可购买品类，再给探索式建议和澄清问题。",
 	"non_guide":              "当前请求是 non_guide：核心诉求不是商品选购，而是平台服务、订单、物流、优惠、评价、购物车或售后等。优先调用可用工具读取真实数据或执行明确动作；只有用户明确要求打开页面/去某页面/找入口，才调用 navigate 类 skill。不要在未查工具时直接用模板话术回答订单状态、优惠券、评价、购物车或售后问题。缺少必要 ID 时，先调用列表类工具定位；仍无法确定再澄清。",
 	"cart_service":           "当前非导购服务意图是 cart_service：处理购物车查看、加购、删除、改数量、选中状态、优惠试算、购物车页面入口，以及只结算购物车中部分商品。读写都必须通过工具执行：加购必须有明确真实 product_id，删除/改数量必须有 cart_item_id；用户说“结算第一件/前两件/最后一件/某个商品名/只结算部分商品”时，必须先 get_cart，按顺序或商品名定位 cart_item_id，把目标项 selected=true、非目标项 selected=false，然后调用 checkout。缺少必要 ID 时先查询或澄清，不要声称没有加购或结算能力。",
-	"order_service":          "当前非导购服务意图是 order_service：处理结算、提交订单、创建订单、订单列表、订单详情、物流、支付、取消订单、确认收货、取件和复购。结算/提交订单必须调用 checkout 创建待支付订单，不能只跳转购物车页面；订单查询必须优先调用 list_orders 或 get_order 获取真实状态。输出要展示订单状态、关键时间、金额和下一步动作，不要编造物流或支付结果。",
+	"order_service":          "当前非导购服务意图是 order_service：处理结算、提交订单、创建订单、订单列表、订单详情、物流、支付、取消订单、确认收货、取件和复购。用户明确要求结算或提交订单时调用 checkout 创建待支付订单；订单查询必须优先调用 list_orders 或 get_order 获取真实状态。输出要展示订单状态、关键时间、金额和下一步动作，不要编造物流或支付结果。",
 	"coupon_service":         "当前非导购服务意图是 coupon_service：处理优惠券、已领券、可领券、促销活动、凑单和优惠试算。根据问题调用 list_user_coupons、list_coupons、list_promotions 或 preview_discount。输出要区分已领取、可领取、可用/不可用和优惠试算结果，不要凭空承诺折扣。列优惠券时可输出 <coupon_list>JSON</coupon_list>；优惠试算时可输出 <discount_preview>JSON</discount_preview>，JSON 必须来自工具 observation。",
 	"review_service":         "当前非导购服务意图是 review_service：处理商品评价查询、评价摘要、评分、差评要点和发布评价。查询评价必须有 product_id；发布评价必须定位已完成订单项。输出要基于工具返回的评分、评论内容和摘要，不要编造用户评价。评价摘要可输出 <review_summary>JSON</review_summary>，JSON 必须来自评价工具 observation。",
 	"after_sales_service":    "当前非导购服务意图是 after_sales_service：处理退款、退货、换货、保修、发票、投诉和售后规则。规则类问题优先查 search_knowledge；已购商品相关问题先定位订单。输出要说明可确认规则、需要用户补充的信息和下一步入口，不承诺未查到的售后结论。规则清单可输出 <after_sales_policy>JSON</after_sales_policy>，JSON 必须来自知识库或订单 observation。",

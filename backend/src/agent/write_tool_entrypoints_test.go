@@ -134,7 +134,7 @@ func TestWriteToolsReactErrorObservationTraceAndCorrection(t *testing.T) {
 	}
 }
 
-func TestWriteToolsFastActionsRemainValidated(t *testing.T) {
+func TestWriteToolsCartAndCheckoutPlansUseReact(t *testing.T) {
 	for _, tc := range []struct{ intent, query, tool string }{
 		{"cart_service", "把 p_test 加入购物车", toolAddCartItem}, {"cart_add", "把 p_test 加入购物车", toolAddCartItem},
 		{"order_service", "结算购物车", toolCheckout}, {"checkout_confirm", "结算购物车", toolCheckout},
@@ -142,28 +142,27 @@ func TestWriteToolsFastActionsRemainValidated(t *testing.T) {
 		t.Run(tc.intent, func(t *testing.T) {
 			s := newWriteToolSpy()
 			r := testWriteRuntime(s)
-			if tc.tool == toolAddCartItem {
-				r.replaceStoreForTest(legacyCartCatalogSpy(s))
+			steps := 0
+			r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
+				steps++
+				if tc.tool == toolCheckout && steps == 1 {
+					return readModelResponse(`{"type":"tool_call","tool":"get_cart","arguments":{}}`), nil
+				}
+				if steps == 1 || (tc.tool == toolCheckout && steps == 2) {
+					return readModelResponse(fmt.Sprintf(`{"type":"tool_call","tool":%q,"arguments":%s}`, tc.tool, validWriteArguments[tc.tool])), nil
+				}
+				if got := readModelObservation(t, req); !strings.Contains(got, `"ok":true`) {
+					t.Fatal(got)
+				}
+				return readModelResponse("<final>已根据工具结果处理。</final>"), nil
+			})
+			result, err := r.runReactAgent(t.Context(), domain.AgentRun{AccountID: "acct_test", RunID: "run_test"}, runPlan{Route: "non_guide", Intent: tc.intent}, tc.query, nil, func(domain.SSEEvent) error { return nil })
+			if err != nil || steps < 2 || s.calls[tc.tool] != 1 || result.Generation.TerminationReason != "final_complete" {
+				t.Fatal(s.calls, result, err)
 			}
-			result, handled, err := r.runNonGuideAction(context.Background(), domain.AgentRun{AccountID: "acct_test", RunID: "run_test"}, runPlan{Route: "non_guide", Intent: tc.intent}, tc.query, func(domain.SSEEvent) error { return nil })
-			if err != nil || !handled || len(result.Observations) != 1 || !result.Observations[0].OK || s.calls[tc.tool] != 1 {
-				t.Fatalf("result=%+v handled=%v err=%v calls=%v", result, handled, err, s.calls)
-			}
-			if tc.tool == toolAddCartItem && s.quantity != 1 {
-				t.Errorf("fast add quantity=%d", s.quantity)
+			if (tc.tool == toolAddCartItem && s.quantity != 1) || (tc.tool == toolCheckout && (len(result.Observations) != 2 || result.Observations[0].Tool != toolGetCart)) {
+				t.Fatal(s.quantity, s.calls)
 			}
 		})
 	}
-	// A literal ID from the quick action parser must still meet the tool contract.
-	s := newWriteToolSpy()
-	r := testWriteRuntime(s)
-	result, handled, err := r.runNonGuideAction(context.Background(), domain.AgentRun{AccountID: "acct_test", RunID: "run_test"}, runPlan{Route: "non_guide", Intent: "cart_service"}, "把 p_"+strings.Repeat("a", 64)+" 加入购物车", func(domain.SSEEvent) error { return nil })
-	if err != nil || !handled || len(result.Observations) != 1 {
-		t.Fatalf("result=%+v handled=%v err=%v", result, handled, err)
-	}
-	assertWriteArgumentError(t, result.Observations[0], "invalid_value", "product_id")
-	if len(s.calls) != 0 {
-		t.Fatalf("invalid fast action reached Store: %v", s.calls)
-	}
-	assertWriteErrorTrace(t, s, toolAddCartItem, "invalid_value", "product_id")
 }

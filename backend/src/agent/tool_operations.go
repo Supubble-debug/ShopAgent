@@ -14,7 +14,6 @@ import (
 type toolOperationContextKey struct{}
 type toolOperationScope struct {
 	AccountID, RunID, OperationID, ActionRef string
-	ExpectedAddQuantity                      *int
 }
 
 type toolOperationMetadata struct {

@@ -31,7 +31,7 @@ func TestMessageIdentityLostResponseAndRunCreationGapMySQL(t *testing.T) {
 				t.Fatal(e)
 			}
 			center := configcenter.NewMemoryCenter([]domain.AppConfig{{ConfigKey: "memory.enabled", ConfigValue: "false"}})
-			mock := httptest.NewServer(generationmock.Handler("fixed_action"))
+			mock := httptest.NewServer(generationmock.Handler("cart_add"))
 			defer mock.Close()
 			rt := agent.NewRuntime(st, center, slog.New(slog.NewTextHandler(io.Discard, nil)), agent.RuntimeConfig{Models: agent.ModelConfig{APIKey: "local-test", BaseURL: mock.URL}})
 			server := NewServer(st, center, rt, slog.New(slog.NewTextHandler(io.Discard, nil)))

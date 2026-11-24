@@ -88,13 +88,10 @@ func TestCartServiceAllowsPartialCheckoutTools(t *testing.T) {
 			t.Fatalf("cart_service policy prompt missing %q:\n%s", want, prompt)
 		}
 	}
-	for _, tool := range []string{toolGetCart, toolAddCartItem, toolUpdateCartItem, toolDeleteCartItem, toolPreviewDiscount, toolCheckout} {
+	for _, tool := range []string{toolSearchProducts, toolGetCart, toolAddCartItem, toolUpdateCartItem, toolDeleteCartItem, toolPreviewDiscount, toolCheckout} {
 		if !runtime.toolAllowedForPlan(context.Background(), plan, tool) {
 			t.Fatalf("cart_service should allow %s", tool)
 		}
-	}
-	if runtime.toolAllowedForPlan(context.Background(), plan, toolSearchProducts) {
-		t.Fatalf("cart_service should not allow product search")
 	}
 	if !runtime.skillAllowedForPlan(context.Background(), plan, skillNavigateCart) {
 		t.Fatalf("cart_service should allow navigate_cart")
@@ -147,5 +144,37 @@ func TestFinalOutputRulesStripsLegacyServiceBlockRulesFromGlobalConfig(t *testin
 	}
 	if !strings.Contains(guideRules, "不输出隐藏推理") {
 		t.Fatalf("strip should keep following generic rules:\n%s", guideRules)
+	}
+}
+
+type legacyCartToolPolicyStore struct{ *writeToolSpy }
+
+func (legacyCartToolPolicyStore) GetActiveAgentPrompt(_ context.Context, key string) (domain.AgentPrompt, bool) {
+	if key != "agent.prompt.intent_tool_policy" {
+		return domain.AgentPrompt{}, false
+	}
+	return domain.AgentPrompt{Content: `{
+		"cart_service":{"tools":["get_cart","add_cart_item"],"disabled":["search_products"]},
+		"order_service":{"tools":["get_cart","checkout"],"disabled":["search_products","add_cart_item"]}
+	}`}, true
+}
+
+func TestPublishedCartPolicyAllowsSearchWithoutWideningOrderWrites(t *testing.T) {
+	store := newWriteToolSpy()
+	r := testWriteRuntime(store)
+	r.replaceStoreForTest(legacyCartToolPolicyStore{store})
+	for _, intent := range []string{"cart_service", "cart_add"} {
+		plan := runPlan{Route: "non_guide", Intent: intent}
+		if !r.toolAllowedForPlan(t.Context(), plan, toolSearchProducts) || !r.toolAllowedForPlan(t.Context(), plan, toolAddCartItem) ||
+			r.toolAllowedForPlan(t.Context(), plan, toolCheckout) {
+			t.Fatal(intent, r.policyForPlan(t.Context(), plan))
+		}
+	}
+	for _, intent := range []string{"order_service", "checkout_confirm"} {
+		plan := runPlan{Route: "non_guide", Intent: intent}
+		if !r.toolAllowedForPlan(t.Context(), plan, toolCheckout) || r.toolAllowedForPlan(t.Context(), plan, toolAddCartItem) ||
+			r.toolAllowedForPlan(t.Context(), plan, toolSearchProducts) {
+			t.Fatal(intent, r.policyForPlan(t.Context(), plan))
+		}
 	}
 }

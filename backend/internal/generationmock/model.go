@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -14,8 +15,11 @@ func Handler(scenario string) http.Handler {
 	var calls atomic.Int32
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Stream bool   `json:"stream"`
-			Model  string `json:"model"`
+			Stream   bool   `json:"stream"`
+			Model    string `json:"model"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if !req.Stream {
@@ -24,7 +28,7 @@ func Handler(scenario string) http.Handler {
 				return
 			}
 			content := `{"route":"guide","level":"P1","intent":"product_deep","secondary_level":"None"}`
-			if scenario == "fixed_action" {
+			if scenario == "cart_add" || scenario == "cart_clarification" {
 				content = `{"route":"non_guide","intent":"cart_service"}`
 			}
 			if req.Model == "test-followups" {
@@ -57,6 +61,22 @@ func Handler(scenario string) http.Handler {
 		}
 		done := func() { fmt.Fprint(w, "data: [DONE]\n\n"); w.(http.Flusher).Flush() }
 		switch scenario {
+		case "cart_add":
+			last := ""
+			if len(req.Messages) > 0 {
+				last = req.Messages[len(req.Messages)-1].Content
+			}
+			if !strings.HasPrefix(last, "Observation:\n") {
+				delta(`{"type":"tool_call","tool":"add_cart_item","arguments":{"product_id":"p_mouse_001","quantity":1}}`)
+			} else if strings.Contains(last, `"ok":true`) {
+				delta("<final>已加入购物车。</final>")
+			} else {
+				delta("<final>本次未能加入购物车。</final>")
+			}
+			done()
+		case "cart_clarification":
+			delta("<final>请确认要加入购物车的商品。</final>")
+			done()
 		case "protocol_error":
 			delta("不符合协议的输出")
 			done()

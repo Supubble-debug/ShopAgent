@@ -33,13 +33,12 @@ func cartSavingsBlocks(observation toolObservation) []domain.AgentBlock {
 	return blocks
 }
 
-func emitCartSavingsBlocks(runID string, observation toolObservation, result *reactRunResult, emit func(domain.SSEEvent) error) error {
+func emitCartSavingsBlocks(runID string, observation toolObservation, emit func(domain.SSEEvent) error) error {
 	for _, block := range cartSavingsBlocks(observation) {
 		item := block
 		if err := emit(domain.SSEEvent{Type: "block_delta", RunID: runID, Block: &item}); err != nil {
 			return err
 		}
-		result.FinalBlocks = append(result.FinalBlocks, block)
 	}
 	return nil
 }

@@ -73,14 +73,14 @@ func (r *Runtime) toolFocusPrompt(ctx context.Context, plan runPlan) string {
 		lines = append(lines, "资料查证时必须取得本轮 search_knowledge 证据；search_products 仅提供商品信息，找到商品不等于已读资料。当前明确指定资料名时可直接独立知识查询，不必先搜商品；明确商品已获得可靠 product_id 时使用该 ID 限定关联资料，不猜 ID、不以标题相似冒充关联。不带商品范围时必须核对命中文档是否对应当前指定对象，排除其他商品专属资料，不能把独立资料当作所有商品规则。价格、库存已由业务接口提供时不要求查知识。健康无匹配或缺少事实应说明无法确认/请求补充，工具执行异常说明暂时无法查询，不称业务不支持；不得编造。历史回答复用不是本轮新检索，当前明确新对象优先于历史。")
 	}
 	if containsString(policy.Tools, toolAddCartItem) {
-		lines = append(lines, "加购前必须有明确 product_id；不能根据购物车内容、列表位置或猜测的 product_id 加购。用户明确要求新增几件时，quantity 必须填写该新增件数，不能省略默认到1，也不能把新增数量当成购物车最终总数；数量有歧义先澄清。")
+		lines = append(lines, "只有本轮用户明确要求加购时才调用 add_cart_item。浏览、对比、询问、假设或提及历史操作时不要写购物车。加购目标使用本轮用户明确提供的 product_id、近期真实展示的商品卡或本轮相关搜索结果；按卡片所在轮次及 position 理解指代。商品、规格或数量有歧义时先用 search_products 核实或请用户简短确认。quantity 是本次新增件数；用户明确说了数量时必须填写，不能使用购物车总数。")
 		lines = append(lines, "加购成功的 observation.savings 已自动查询当前购物车适用优惠。必须向用户说明可领取的优惠券及领取后预计额外节省金额；已领券在下单时自动择优使用。未领券只提醒，不擅自领取；多张候选券的预计额外节省不能相加。优惠查询不可用时如实说明，不影响已成功的加购。")
 	}
 	if containsString(policy.Tools, toolUpdateCartItem) || containsString(policy.Tools, toolDeleteCartItem) {
 		lines = append(lines, "修改或删除购物车前必须有 cart_item_id；如果用户按序号描述，先调用 get_cart。可合并更新优先一次 quantity+selected；同目标独立动作先调用 plan_cart_updates(mode=sequential)，只引用返回的 action_ref。tool_call 顶层可带 action_ref，arguments 仍仅含业务字段。按 depends_on 执行；重复提议沿用原引用；conflict 不可改参或自造 ID；uncertain 先恢复原动作，clarification_required 应 final 请求用户澄清。")
 	}
 	if containsString(policy.Tools, toolCheckout) {
-		lines = append(lines, "checkout 前先调用 get_cart，确认存在选中商品。")
+		lines = append(lines, "只有本轮用户明确要求结算或提交订单时才调用 checkout。仅询问金额、流程或提及历史结算时只读或回答。checkout 前先调用 get_cart，确认选中项；以工具的实际结果确认是否下单。")
 	}
 	lines = append(lines,
 		"本轮只能调用“可用工具”列表中的工具；禁止调用未列出的工具。",
@@ -179,7 +179,11 @@ func (r *Runtime) skillAllowedForPlan(ctx context.Context, plan runPlan, skill s
 
 func (r *Runtime) policyForPlan(ctx context.Context, plan runPlan) intentToolPolicy {
 	policies := parseIntentToolPolicies(r.stringConfig(ctx, "agent.prompt.intent_tool_policy", configcenter.DefaultIntentToolPolicyPrompt))
-	keys := []string{plan.ReferenceIntent(), plan.Route}
+	keys := []string{plan.ReferenceIntent()}
+	if plan.Route == "non_guide" {
+		keys = appendUnique(keys, normalizeNonGuideIntent(plan.Intent, "non_guide"))
+	}
+	keys = appendUnique(keys, plan.Route)
 	if plan.Route == "guide" {
 		keys = append(keys, "category_shop_no_brand")
 	}
@@ -190,7 +194,15 @@ func (r *Runtime) policyForPlan(ctx context.Context, plan runPlan) intentToolPol
 			continue
 		}
 		if policy, ok := policies[key]; ok {
-			return stockToolPolicy(normalizeIntentToolPolicy(policy), plan)
+			policy = stockToolPolicy(normalizeIntentToolPolicy(policy), plan)
+			if plan.Route == "non_guide" && normalizeNonGuideIntent(plan.Intent, "non_guide") == "cart_service" &&
+				slices.Contains(policy.Tools, toolAddCartItem) && !slices.Contains(policy.Disabled, toolAddCartItem) {
+				// Older published policies predate product lookup inside the cart flow.
+				policy.Tools = appendUnique(policy.Tools, toolSearchProducts)
+				policy.Disabled = slices.DeleteFunc(policy.Disabled, func(tool string) bool { return tool == toolSearchProducts })
+				sort.Strings(policy.Tools)
+			}
+			return policy
 		}
 	}
 	return stockToolPolicy(intentToolPolicy{Tools: []string{toolSearchProducts, toolSearchKnowledge}}, plan)

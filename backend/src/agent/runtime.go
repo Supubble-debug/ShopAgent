@@ -217,13 +217,7 @@ func (r *Runtime) Stream(ctx context.Context, run domain.AgentRun, message domai
 		r.emitNeedSummaryStep(needSummaryCtx, run, effectiveQuery, plan, emit)
 	}()
 
-	result, handled, err := r.runNonGuideAction(ctx, run, plan, effectiveQuery, emit)
-	if err != nil {
-		return err
-	}
-	if !handled {
-		result, err = r.runReactAgent(ctx, run, plan, effectiveQuery, message.Attachments, emit)
-	}
+	result, err := r.runReactAgent(ctx, run, plan, effectiveQuery, message.Attachments, emit)
 	answerText = result.LastText
 	if err != nil {
 		return err
@@ -879,14 +873,6 @@ func isGreeting(query string) bool {
 	return normalized == "你好" || normalized == "您好" || normalized == "hello" || normalized == "hi" || normalized == "嗨" || normalized == "谢谢" || normalized == "谢谢你" || normalized == "你是谁"
 }
 
-func looksCartAdd(query string) bool {
-	return containsAny(query, []string{"加到购物车", "加入购物车", "加购物车", "放进购物车", "加购"}) || cartPrefixAddPattern.MatchString(query)
-}
-
-func looksCheckout(query string) bool {
-	return containsAny(query, []string{"下单", "结算", "提交订单", "确认购买", "确认订单"})
-}
-
 func formatProducts(products []domain.ProductCard, limit int) string {
 	if len(products) == 0 {
 		return "无候选商品"
@@ -994,7 +980,8 @@ func isGenericImageQuery(query string) bool {
 			return true
 		}
 	}
-	return len([]rune(normalized)) <= 4 && !looksCartAdd(normalized) && !looksCheckout(normalized)
+	// Keep short user instructions intact for the planner even when an image is attached.
+	return false
 }
 
 func formatQueryWithAttachments(query string, attachments []domain.Attachment) string {

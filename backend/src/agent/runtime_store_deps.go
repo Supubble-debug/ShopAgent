@@ -15,8 +15,6 @@ type runtimeStoreDeps struct {
 	brandLabels        store.ProductBrandLabelReader
 	rerankDetails      store.ProductRerankDetailReader
 	productUserSources store.ProductUserSourceReader
-	cartCatalog        store.CartCatalogReader
-	cartProduct        store.CartProductReader
 	runGuard           store.RunExecutionGuard
 	runDeadline        store.RunExecutionDeadlineReader
 	structuredMemory   store.StructuredMemoryStore
@@ -31,8 +29,6 @@ func bindRuntimeStoreDeps(s store.Store) *runtimeStoreDeps {
 	deps.brandLabels, _ = s.(store.ProductBrandLabelReader)
 	deps.rerankDetails, _ = s.(store.ProductRerankDetailReader)
 	deps.productUserSources, _ = s.(store.ProductUserSourceReader)
-	deps.cartCatalog, _ = s.(store.CartCatalogReader)
-	deps.cartProduct, _ = s.(store.CartProductReader)
 	deps.runGuard, _ = s.(store.RunExecutionGuard)
 	deps.runDeadline, _ = s.(store.RunExecutionDeadlineReader)
 	deps.structuredMemory, _ = s.(store.StructuredMemoryStore)

@@ -309,7 +309,7 @@ func (r *Runtime) formatQueryWithMemory(query string, memory conversationMemory)
 		}
 	}
 	if len(memory.ReferencedProductIDs) > 0 {
-		b.WriteString("\n相关历史商品（后续如需加购或引用商品，优先使用这里的 item_id/product_id）：\n")
+		b.WriteString("\n相关历史商品（用于理解指代；加购以可信商品来源为准）：\n")
 		if len(memory.UsedMemoryIDs) > 0 {
 			// Preserve each original recommendation separately, including duplicate
 			// products in different rounds and ProductIDs/ProductRefs differences.
