@@ -29,8 +29,6 @@ import com.xzxg.shop.ui.TopBarHelper;
 import com.xzxg.shop.voice.VoiceInputController;
 import com.xzxg.shop.voice.VoiceInputController.SpeechMode;
 
-import android.animation.ValueAnimator;
-import android.animation.AnimatorListenerAdapter;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.Manifest;
@@ -55,7 +53,6 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.ViewTreeObserver;
-import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
@@ -128,6 +125,7 @@ public class ChatActivity extends BaseShopActivity {
     private AgentStreamController streamController;
     private ChatHistoryDrawer historyDrawer;
     private AgentMessageRenderer messageRenderer;
+    private ChatThinkingViewController thinkingViews;
     private FrameLayout root;
     private View statusBarScrim;
     private LinearLayout content;
@@ -160,12 +158,9 @@ public class ChatActivity extends BaseShopActivity {
     private TextView activeAssistantFormCodeText;
     private JSONArray activeAssistantBlocks = new JSONArray();
     private JSONArray activeAssistantSegments = new JSONArray();
-    private ThinkingViewState activeThinking;
     private View activeCartStateCard;
-    private boolean activeAssistantAnswerStarted;
     private boolean hasReceivedThinkingDelta;
     private boolean loggedMissingThinkingDelta;
-    private final List<String> pendingThinkingStatuses = new ArrayList<>();
     private JSONArray activeFollowups = new JSONArray();
     private View activeFollowupsView;
     private String activePage = "chat";
@@ -200,33 +195,6 @@ public class ChatActivity extends BaseShopActivity {
 
     private JSONArray localAttachmentPlaceholders(List<PendingAttachment> attachments) {
         return attachmentController.localPlaceholders(attachments);
-    }
-
-    private static class ThinkingViewState {
-        LinearLayout container;
-        TextView header;
-        LinearLayout detail;
-        boolean expanded = true;
-        boolean completed;
-        boolean segmentSaved;
-        boolean userToggled;
-        boolean hasRendered;
-        boolean lastRenderedExpanded = true;
-        ValueAnimator detailAnimator;
-        final Map<String, ThinkingStageState> stages = new HashMap<>();
-    }
-
-    private static class ThinkingStageState {
-        String stage;
-        String title;
-        String status = "pending";
-        final StringBuilder text = new StringBuilder();
-        JSONArray items = new JSONArray();
-        LinearLayout row;
-        TextView markerView;
-        TextView titleView;
-        TextView bodyView;
-        LinearLayout itemList;
     }
 
     private static class SessionSyncJob {
@@ -271,6 +239,7 @@ public class ChatActivity extends BaseShopActivity {
             }
         });
         streamController = new AgentStreamController();
+        thinkingViews = new ChatThinkingViewController(this, () -> chatScroll, this::scrollBottom, this::appendThinkingSegment);
         historyDrawer = new ChatHistoryDrawer(chatStore);
         messageRenderer = new AgentMessageRenderer(this, api, imageLoader, markdownRenderer, this::enableCopy, this::navigateRoute, new AgentMessageRenderer.ProductActions() {
             @Override
@@ -1973,12 +1942,10 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantMessageBubble = null;
         activeAssistantBlocks = new JSONArray();
         activeAssistantSegments = new JSONArray();
-        activeThinking = null;
+        thinkingViews.resetForAnswer();
         activeCartStateCard = null;
-        activeAssistantAnswerStarted = false;
         hasReceivedThinkingDelta = false;
         loggedMissingThinkingDelta = false;
-        pendingThinkingStatuses.clear();
         activeFollowups = new JSONArray();
         activeFollowupsView = null;
         activeRenderedProductIds.clear();
@@ -2003,13 +1970,11 @@ public class ChatActivity extends BaseShopActivity {
         }
         if ("status".equals(type)) {
             String statusText = event.optString("text", "正在处理...");
-            rememberThinkingStatus(statusText);
             handleThinkingStatus(statusText);
             return;
         }
         if ("thinking_status".equals(type)) {
             String statusText = event.optString("text", event.optString("status", "正在思考..."));
-            rememberThinkingStatus(statusText);
             handleThinkingStatus(statusText);
             return;
         }
@@ -2021,7 +1986,7 @@ public class ChatActivity extends BaseShopActivity {
             logMissingThinkingDeltaIfNeeded(event);
             String delta = event.optString("delta");
             if (delta != null && !delta.isEmpty()) {
-                beginAssistantAnswer();
+                thinkingViews.beginAssistantAnswer();
             }
             appendAssistant(delta);
             return;
@@ -2040,7 +2005,7 @@ public class ChatActivity extends BaseShopActivity {
             if ("text".equals(part.optString("type"))) {
                 return;
             }
-            beginAssistantAnswer();
+            thinkingViews.beginAssistantAnswer();
             flushPendingAssistantForm(false);
             if (isInlineProductBlock(part)) {
                 ensureActiveAssistantMessageBubble(chatList);
@@ -2059,7 +2024,7 @@ public class ChatActivity extends BaseShopActivity {
             if (DEBUG_AGENT_BLOCKS) {
                 Log.d("AgentBlock", value.toString());
             }
-            beginAssistantAnswer();
+            thinkingViews.beginAssistantAnswer();
             flushPendingAssistantForm(false);
             if (isInlineProductBlock(value)) {
                 ensureActiveAssistantMessageBubble(chatList);
@@ -2420,10 +2385,9 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantFormCodeText = null;
         activeAssistantBlocks = new JSONArray();
         activeAssistantSegments = new JSONArray();
-        activeThinking = null;
+        thinkingViews.clearActiveView();
         hasReceivedThinkingDelta = false;
         loggedMissingThinkingDelta = false;
-        pendingThinkingStatuses.clear();
         activeFollowups = new JSONArray();
         activeFollowupsView = null;
         streamController.reset();
@@ -2442,7 +2406,7 @@ public class ChatActivity extends BaseShopActivity {
         boolean hadUnclosedForm = activeAssistantFormMode;
         flushPendingAssistantForm(true);
         flushActiveTextSegment(!hadUnclosedForm);
-        completeThinkingView();
+        thinkingViews.completeThinkingView();
         String markdown = activeAssistantFullMarkdown == null ? "" : activeAssistantFullMarkdown.toString();
         RenderedMarkdown rendered = sanitizeAgentMarkdown(markdown);
         String visibleMarkdown = rendered.visibleMarkdown;
@@ -2468,7 +2432,7 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantMessageBubble = null;
         activeAssistantBlocks = new JSONArray();
         activeAssistantSegments = new JSONArray();
-        activeThinking = null;
+        thinkingViews.clearActiveView();
         activeFollowups = new JSONArray();
         activeFollowupsView = null;
         removeLoadingBubbleIfNeeded();
@@ -2499,7 +2463,7 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantMessageBubble = null;
         activeAssistantBlocks = new JSONArray();
         activeAssistantSegments = new JSONArray();
-        activeThinking = null;
+        thinkingViews.clearActiveView();
         streamController.reset();
         updateInputActionButtonState();
         Button recover = secondaryButton("恢复原消息（沿用编号）");
@@ -2529,7 +2493,7 @@ public class ChatActivity extends BaseShopActivity {
         RenderedMarkdown rendered = sanitizeAgentMarkdown(markdown);
         String visibleMarkdown = rendered.visibleMarkdown;
         removeLoadingBubbleIfNeeded();
-        completeThinkingView();
+        thinkingViews.completeThinkingView();
         if (activeAssistant != null && activeAssistantMessageBubble == null) {
             MarkdownRenderer.setMarkdown(activeAssistant, visibleMarkdown);
         }
@@ -2551,7 +2515,7 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantMessageBubble = null;
         activeAssistantBlocks = new JSONArray();
         activeAssistantSegments = new JSONArray();
-        activeThinking = null;
+        thinkingViews.clearActiveView();
         activeFollowups = new JSONArray();
         activeFollowupsView = null;
         streamController.reset();
@@ -2596,10 +2560,7 @@ public class ChatActivity extends BaseShopActivity {
         boolean hadUnclosedForm = activeAssistantFormMode;
         flushPendingAssistantForm(true);
         flushActiveTextSegment(!hadUnclosedForm);
-        if (activeThinking != null) {
-            appendThinkingSegment(activeThinking);
-            activeThinking.segmentSaved = true;
-        }
+        thinkingViews.saveActiveThinkingSegment();
         String markdown = activeAssistantFullMarkdown == null ? "" : activeAssistantFullMarkdown.toString();
         RenderedMarkdown rendered = sanitizeAgentMarkdown(markdown);
         String visibleMarkdown = rendered.visibleMarkdown;
@@ -2647,7 +2608,7 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantMessageBubble = null;
         activeAssistantBlocks = new JSONArray();
         activeAssistantSegments = new JSONArray();
-        activeThinking = null;
+        thinkingViews.clearActiveView();
         activeFollowups = new JSONArray();
         activeFollowupsView = null;
         removeLoadingBubbleIfNeeded();
@@ -2691,7 +2652,7 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantMessageBubble = null;
         activeAssistantBlocks = new JSONArray();
         activeAssistantSegments = new JSONArray();
-        activeThinking = null;
+        thinkingViews.clearActiveView();
         activeFollowups = new JSONArray();
         activeFollowupsView = null;
         updateInputActionButtonState();
@@ -2729,43 +2690,7 @@ public class ChatActivity extends BaseShopActivity {
         }
         hasReceivedThinkingDelta = true;
         removeLoadingBubbleIfNeeded();
-        ThinkingViewState thinking = ensureThinkingView(chatList, true);
-        String stageKey = thinkingStageKey(rawStage);
-        ThinkingStageState stage = ensureThinkingStage(thinking, stageKey);
-        activateThinkingStage(thinking, stageKey);
-        String title = source.optString("title", "");
-        if (!title.trim().isEmpty()) {
-            stage.title = thinkingStageTitle(stageKey, title);
-        }
-        String status = normalizeThinkingStatus(source.optString("status", ""));
-        if (!status.trim().isEmpty()) {
-            stage.status = status;
-        } else if ("pending".equals(stage.status)) {
-            stage.status = "running";
-        }
-        String delta = thinkingStageTextFromEvent(source);
-        if ("answer_summary".equals(stageKey)) {
-            stage.text.setLength(0);
-            stage.text.append("总结答案完成");
-        } else if (!delta.trim().isEmpty()) {
-            if (stage.text.length() > 0 && !stage.text.toString().endsWith(delta.trim())) {
-                stage.text.append('\n');
-            }
-            if (!stage.text.toString().endsWith(delta.trim())) {
-                stage.text.append(delta.trim());
-            }
-        }
-        JSONArray items = source.optJSONArray("items");
-        if (items == null) {
-            items = source.optJSONArray("products");
-        }
-        if (items != null) {
-            stage.items = items;
-        }
-        renderThinkingView(thinking);
-        if (activeAssistantAnswerStarted && isThinkingComplete(thinking) && !thinking.completed) {
-            completeThinkingView();
-        }
+        thinkingViews.applyThinkingDelta(chatList, rawStage, source);
     }
 
     private JSONObject parseThinkingEvent(JSONObject event) {
@@ -2780,9 +2705,9 @@ public class ChatActivity extends BaseShopActivity {
             parsed.put("type", "thinking_delta");
             parsed.put("run_id", source.optString("run_id", event.optString("run_id", streamController.activeRunId())));
             parsed.put("stage", source.optString("stage", source.optString("id", "")));
-            parsed.put("status", normalizeThinkingStatus(source.optString("status", "")));
+            parsed.put("status", ChatThinkingViewController.normalizeThinkingStatus(source.optString("status", "")));
             parsed.put("title", source.optString("title", ""));
-            parsed.put("delta", thinkingStageTextFromEvent(source));
+            parsed.put("delta", ChatThinkingViewController.thinkingStageTextFromEvent(source));
             JSONArray items = source.optJSONArray("items");
             if (items == null) {
                 items = source.optJSONArray("products");
@@ -2809,7 +2734,7 @@ public class ChatActivity extends BaseShopActivity {
         if (items == null) {
             items = source.optJSONArray("products");
         }
-        String delta = thinkingStageTextFromEvent(source);
+        String delta = ChatThinkingViewController.thinkingStageTextFromEvent(source);
         Log.d(TAG,
                 "ThinkingEvent " + reason
                         + " type=" + event.optString("type", "")
@@ -2831,19 +2756,6 @@ public class ChatActivity extends BaseShopActivity {
         startFallbackThinkingTimeline();
     }
 
-    private void rememberThinkingStatus(String text) {
-        if (text == null) {
-            return;
-        }
-        String value = text.trim();
-        if (value.isEmpty()) {
-            return;
-        }
-        if (pendingThinkingStatuses.isEmpty() || !pendingThinkingStatuses.get(pendingThinkingStatuses.size() - 1).equals(value)) {
-            pendingThinkingStatuses.add(value);
-        }
-    }
-
     private void handleThinkingStatus(String statusText) {
         String value = statusText == null ? "" : statusText.trim();
         if (value.isEmpty()) {
@@ -2854,443 +2766,18 @@ public class ChatActivity extends BaseShopActivity {
             return;
         }
         removeLoadingBubbleIfNeeded();
-        ThinkingViewState thinking = ensureThinkingView(chatList, true);
-        String stageKey = thinkingStageKeyFromStatus(value);
-        ThinkingStageState stage = ensureThinkingStage(thinking, stageKey);
-        activateThinkingStage(thinking, stageKey);
-        if ("pending".equals(stage.status)) {
-            stage.status = "running";
-        }
-        if (stage.text.length() == 0) {
-            stage.text.append(value);
-        } else if (!stage.text.toString().contains(value)) {
-            stage.text.append('\n').append(value);
-        }
-        renderThinkingView(thinking);
-    }
-
-    private String thinkingStageKeyFromStatus(String text) {
-        String value = text == null ? "" : text.trim().toLowerCase();
-        if (value.contains("买手") || value.contains("经验") || value.contains("查询") || value.contains("检索") || value.contains("商品") || value.contains("知识库") || value.contains("工具")) {
-            return "buyer_experience";
-        }
-        if (value.contains("总结") || value.contains("答案") || value.contains("回答") || value.contains("整理")) {
-            return "answer_summary";
-        }
-        return "user_need";
-    }
-
-    private String normalizeThinkingStatus(String status) {
-        String value = status == null ? "" : status.trim().toLowerCase();
-        if (value.isEmpty()) {
-            return "";
-        }
-        if ("done".equals(value) || "complete".equals(value) || "finished".equals(value) || "success".equals(value)) {
-            return "completed";
-        }
-        if ("doing".equals(value) || "active".equals(value) || "in_progress".equals(value)) {
-            return "running";
-        }
-        return value;
+        thinkingViews.applyThinkingStatus(chatList, value);
     }
 
     private void startFallbackThinkingTimeline() {
-        if (activeThinking != null || chatList == null) {
+        if (thinkingViews.hasActiveView() || chatList == null) {
             return;
         }
         removeLoadingBubbleIfNeeded();
-        ThinkingViewState thinking = ensureThinkingView(chatList, true);
-        ThinkingStageState userNeed = ensureThinkingStage(thinking, "user_need");
-        userNeed.status = "completed";
-        String title = streamController.activeTitle().trim();
-        if (!title.isEmpty()) {
-            userNeed.text.append("已理解用户需求：").append(title);
-        } else {
-            userNeed.text.append("已理解用户本轮导购需求。");
-        }
-        thinking.expanded = true;
-        renderThinkingView(thinking);
+        thinkingViews.startFallbackThinkingTimeline(chatList, streamController.activeTitle());
     }
 
-    private String fallbackBuyerExperienceText() {
-        if (pendingThinkingStatuses.isEmpty()) {
-            return "已结合商品库、知识库和可用经验信息进行筛选，优先按需求匹配度、价格带和库存状态整理推荐。";
-        }
-        StringBuilder builder = new StringBuilder("处理过程：");
-        for (int i = 0; i < pendingThinkingStatuses.size(); i++) {
-            if (i > 0) {
-                builder.append('\n');
-            }
-            builder.append("- ").append(pendingThinkingStatuses.get(i));
-        }
-        return builder.toString();
-    }
-
-    private ThinkingViewState ensureThinkingView(LinearLayout parent, boolean active) {
-        if (active && activeThinking != null && activeThinking.container != null) {
-            return activeThinking;
-        }
-        ThinkingViewState thinking = new ThinkingViewState();
-        thinking.container = new LinearLayout(this);
-        thinking.container.setOrientation(LinearLayout.VERTICAL);
-        thinking.container.setPadding(0, dp(6), 0, dp(8));
-        thinking.header = new TextView(this);
-        thinking.header.setTextSize(15);
-        thinking.header.setTextColor(Color.rgb(75, 85, 99));
-        thinking.header.setGravity(Gravity.CENTER_VERTICAL);
-        thinking.header.setPadding(0, dp(6), 0, dp(6));
-        thinking.header.setOnClickListener(v -> {
-            int beforeScrollY = chatScroll == null ? 0 : chatScroll.getScrollY();
-            thinking.expanded = !thinking.expanded;
-            thinking.userToggled = true;
-            renderThinkingView(thinking, true, true);
-            if (chatScroll != null) {
-                chatScroll.post(() -> chatScroll.setScrollY(beforeScrollY));
-            }
-        });
-        thinking.detail = new LinearLayout(this);
-        thinking.detail.setOrientation(LinearLayout.VERTICAL);
-        thinking.container.addView(thinking.header, new LinearLayout.LayoutParams(-1, -2));
-        thinking.container.addView(thinking.detail, new LinearLayout.LayoutParams(-1, -2));
-        if (parent != null) {
-            parent.addView(thinking.container, new LinearLayout.LayoutParams(-1, -2));
-        }
-        if (active) {
-            activeThinking = thinking;
-        }
-        return thinking;
-    }
-
-    private ThinkingStageState ensureThinkingStage(ThinkingViewState thinking, String key) {
-        String stageKey = thinkingStageKey(key);
-        ThinkingStageState stage = thinking.stages.get(stageKey);
-        if (stage != null) {
-            return stage;
-        }
-        stage = new ThinkingStageState();
-        stage.stage = stageKey;
-        stage.title = thinkingStageTitle(stageKey, "");
-        thinking.stages.put(stageKey, stage);
-        return stage;
-    }
-
-    private void activateThinkingStage(ThinkingViewState thinking, String stageKey) {
-        if (thinking == null) {
-            return;
-        }
-        int activeIndex = thinkingStageIndex(stageKey);
-        for (ThinkingStageState existing : thinking.stages.values()) {
-            if (existing == null || existing.stage == null) {
-                continue;
-            }
-            int existingIndex = thinkingStageIndex(existing.stage);
-            if (activeIndex >= 0 && existingIndex >= 0 && existingIndex < activeIndex && !"failed".equals(existing.status)) {
-                existing.status = "completed";
-            }
-        }
-        ThinkingStageState activeStage = ensureThinkingStage(thinking, stageKey);
-        if (!"completed".equals(activeStage.status) && !"failed".equals(activeStage.status)) {
-            activeStage.status = "running";
-        }
-    }
-
-    private void renderThinkingView(ThinkingViewState thinking) {
-        renderThinkingView(thinking, false, false);
-    }
-
-    private void renderThinkingView(ThinkingViewState thinking, boolean preserveScroll) {
-        renderThinkingView(thinking, preserveScroll, false);
-    }
-
-    private void renderThinkingView(ThinkingViewState thinking, boolean preserveScroll, boolean animateExpansion) {
-        if (thinking == null || thinking.header == null || thinking.detail == null) {
-            return;
-        }
-        boolean wasRendered = thinking.hasRendered;
-        boolean wasExpanded = wasRendered && thinking.lastRenderedExpanded;
-        String headerText = thinking.completed ? "✦  已完成思考 " : "✦  正在思考 ";
-        thinking.header.setTextColor(thinking.completed ? Color.rgb(156, 163, 175) : Color.rgb(107, 114, 128));
-        thinking.header.setText(headerText + (thinking.expanded ? "收起" : "展开"));
-        if (thinking.detailAnimator != null) {
-            thinking.detailAnimator.cancel();
-            thinking.detailAnimator = null;
-        }
-        if (thinking.expanded) {
-            populateThinkingDetail(thinking);
-            boolean shouldAnimate = animateExpansion && wasRendered && !wasExpanded;
-            if (shouldAnimate) {
-                animateThinkingDetail(thinking, true, preserveScroll);
-            } else {
-                setThinkingDetailExpandedNow(thinking, true);
-                if (!preserveScroll) {
-                    scrollBottom();
-                }
-            }
-        } else {
-            boolean shouldAnimate = animateExpansion && wasRendered && wasExpanded && thinking.detail.getVisibility() == View.VISIBLE;
-            if (shouldAnimate) {
-                populateThinkingDetail(thinking);
-                animateThinkingDetail(thinking, false, preserveScroll);
-            } else {
-                setThinkingDetailExpandedNow(thinking, false);
-                if (!preserveScroll) {
-                    scrollBottom();
-                }
-            }
-        }
-        thinking.hasRendered = true;
-        thinking.lastRenderedExpanded = thinking.expanded;
-    }
-
-    private void populateThinkingDetail(ThinkingViewState thinking) {
-        thinking.detail.setVisibility(View.VISIBLE);
-        thinking.detail.removeAllViews();
-        for (String key : thinkingStageOrder()) {
-            ThinkingStageState stage = thinking.stages.get(key);
-            if (stage == null) {
-                continue;
-            }
-            ensureThinkingStageViews(stage);
-            updateThinkingStageViews(stage);
-            LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
-            rowParams.setMargins(0, 0, 0, dp(14));
-            thinking.detail.addView(stage.row, rowParams);
-        }
-    }
-
-    private void setThinkingDetailExpandedNow(ThinkingViewState thinking, boolean expanded) {
-        ViewGroup.LayoutParams params = thinking.detail.getLayoutParams();
-        if (params == null) {
-            params = new LinearLayout.LayoutParams(-1, -2);
-        }
-        params.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-        thinking.detail.setLayoutParams(params);
-        thinking.detail.setAlpha(1f);
-        if (expanded) {
-            thinking.detail.setVisibility(View.VISIBLE);
-        } else {
-            thinking.detail.setVisibility(View.GONE);
-            thinking.detail.removeAllViews();
-        }
-    }
-
-    private void animateThinkingDetail(ThinkingViewState thinking, boolean expanding, boolean preserveScroll) {
-        int startHeight;
-        int endHeight;
-        if (expanding) {
-            startHeight = 0;
-            endHeight = measuredThinkingDetailHeight(thinking);
-            thinking.detail.setVisibility(View.VISIBLE);
-            thinking.detail.setAlpha(0f);
-        } else {
-            startHeight = thinking.detail.getHeight();
-            if (startHeight <= 0) {
-                startHeight = measuredThinkingDetailHeight(thinking);
-            }
-            endHeight = 0;
-            thinking.detail.setVisibility(View.VISIBLE);
-            thinking.detail.setAlpha(1f);
-        }
-        if (endHeight <= 0 && expanding) {
-            setThinkingDetailExpandedNow(thinking, true);
-            return;
-        }
-        ViewGroup.LayoutParams params = thinking.detail.getLayoutParams();
-        if (params == null) {
-            params = new LinearLayout.LayoutParams(-1, startHeight);
-        }
-        params.height = startHeight;
-        thinking.detail.setLayoutParams(params);
-        ValueAnimator animator = ValueAnimator.ofInt(startHeight, endHeight);
-        animator.setDuration(expanding ? 220 : 180);
-        animator.setInterpolator(new DecelerateInterpolator());
-        animator.addUpdateListener(animation -> {
-            int height = (int) animation.getAnimatedValue();
-            ViewGroup.LayoutParams layoutParams = thinking.detail.getLayoutParams();
-            layoutParams.height = height;
-            thinking.detail.setLayoutParams(layoutParams);
-            float fraction = animation.getAnimatedFraction();
-            thinking.detail.setAlpha(expanding ? fraction : (1f - fraction));
-            if (!preserveScroll) {
-                scrollBottom();
-            }
-        });
-        animator.addListener(new AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(android.animation.Animator animation) {
-                if (thinking.detailAnimator != animation) {
-                    return;
-                }
-                thinking.detailAnimator = null;
-                setThinkingDetailExpandedNow(thinking, expanding);
-                if (!preserveScroll) {
-                    scrollBottom();
-                }
-            }
-
-            @Override
-            public void onAnimationCancel(android.animation.Animator animation) {
-                if (thinking.detailAnimator == animation) {
-                    thinking.detailAnimator = null;
-                }
-            }
-        });
-        thinking.detailAnimator = animator;
-        animator.start();
-    }
-
-    private int measuredThinkingDetailHeight(ThinkingViewState thinking) {
-        int width = thinking.detail.getWidth();
-        if (width <= 0 && thinking.container != null) {
-            width = thinking.container.getWidth();
-        }
-        if (width <= 0) {
-            width = Math.max(1, getResources().getDisplayMetrics().widthPixels - dp(32));
-        }
-        int widthSpec = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY);
-        int heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
-        thinking.detail.measure(widthSpec, heightSpec);
-        return thinking.detail.getMeasuredHeight();
-    }
-
-    private void ensureThinkingStageViews(ThinkingStageState stage) {
-        if (stage.row != null) {
-            return;
-        }
-        stage.row = new LinearLayout(this);
-        stage.row.setOrientation(LinearLayout.HORIZONTAL);
-        stage.row.setGravity(Gravity.TOP);
-        stage.row.setPadding(0, dp(6), 0, dp(10));
-        stage.markerView = new TextView(this);
-        stage.markerView.setTextSize(14);
-        stage.markerView.setGravity(Gravity.CENTER);
-        stage.markerView.setIncludeFontPadding(false);
-        stage.markerView.setLineSpacing(1, 1);
-        stage.markerView.setTextColor(Color.rgb(156, 163, 175));
-        stage.row.addView(stage.markerView, new LinearLayout.LayoutParams(dp(28), dp(24)));
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        stage.titleView = new TextView(this);
-        stage.titleView.setTextSize(16);
-        stage.titleView.setTextColor(Color.rgb(107, 114, 128));
-        stage.titleView.setGravity(Gravity.CENTER_VERTICAL);
-        stage.titleView.setIncludeFontPadding(false);
-        stage.titleView.setPadding(0, 0, 0, 0);
-        stage.titleView.setMinHeight(dp(24));
-        stage.bodyView = new TextView(this);
-        stage.bodyView.setTextSize(14);
-        stage.bodyView.setTextColor(Color.rgb(145, 151, 161));
-        stage.bodyView.setLineSpacing(4, 1);
-        stage.bodyView.setPadding(0, dp(5), 0, 0);
-        stage.itemList = new LinearLayout(this);
-        stage.itemList.setOrientation(LinearLayout.VERTICAL);
-        body.addView(stage.titleView, new LinearLayout.LayoutParams(-1, dp(24)));
-        body.addView(stage.bodyView, new LinearLayout.LayoutParams(-1, -2));
-        body.addView(stage.itemList, new LinearLayout.LayoutParams(-1, -2));
-        stage.row.addView(body, new LinearLayout.LayoutParams(0, -2, 1));
-    }
-
-    private void updateThinkingStageViews(ThinkingStageState stage) {
-        boolean done = "completed".equals(stage.status);
-        boolean running = "running".equals(stage.status);
-        stage.markerView.setText(done ? "✓" : (running ? "●" : "○"));
-        stage.markerView.setTextColor(done ? Color.rgb(120, 130, 145) : (running ? Color.rgb(17, 24, 39) : Color.rgb(180, 187, 198)));
-        String suffix = done ? "完成" : (running ? "中" : "");
-        stage.titleView.setText(stage.title + suffix);
-        stage.titleView.setTextColor(done || running ? Color.rgb(93, 101, 115) : Color.rgb(156, 163, 175));
-        String body = stage.text.toString().trim();
-        stage.bodyView.setText(body);
-        stage.bodyView.setVisibility(body.isEmpty() ? View.GONE : View.VISIBLE);
-        stage.itemList.removeAllViews();
-        if ("buyer_experience".equals(stage.stage) && stage.items.length() > 0) {
-            HorizontalScrollView scroll = new HorizontalScrollView(this);
-            scroll.setHorizontalScrollBarEnabled(false);
-            LinearLayout cards = new LinearLayout(this);
-            cards.setOrientation(LinearLayout.HORIZONTAL);
-            for (int i = 0; i < stage.items.length(); i++) {
-                JSONObject item = stage.items.optJSONObject(i);
-                if (item == null) {
-                    continue;
-                }
-                LinearLayout card = thinkingExperienceCard(item);
-                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(190), -2);
-                params.setMargins(0, dp(6), dp(10), 0);
-                cards.addView(card, params);
-            }
-            scroll.addView(cards);
-            stage.itemList.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
-        }
-    }
-
-    private LinearLayout thinkingExperienceCard(JSONObject item) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(12), dp(10), dp(12), dp(10));
-        card.setBackground(rounded(Color.rgb(248, 249, 251), dp(10)));
-        TextView title = strong(item.optString("title", item.optString("name", "买手经验")));
-        title.setTextSize(14);
-        card.addView(title, new LinearLayout.LayoutParams(-1, -2));
-        String summaryText = item.optString("summary",
-                item.optString("recommendReason",
-                        item.optString("recommend_reason",
-                                item.optString("content", item.optString("text", "")))));
-        String price = item.optString("price", "");
-        if (!price.trim().isEmpty()) {
-            summaryText = summaryText.trim().isEmpty() ? ("价格：" + price) : (summaryText + "\n价格：" + price);
-        }
-        TextView summary = muted(summaryText);
-        summary.setTextSize(13);
-        summary.setMaxLines(4);
-        card.addView(summary, new LinearLayout.LayoutParams(-1, -2));
-        return card;
-    }
-
-    private void completeThinkingView() {
-        if (activeThinking == null) {
-            return;
-        }
-        boolean animateCollapse = !activeThinking.completed && !activeThinking.userToggled;
-        activeThinking.completed = true;
-        markKnownThinkingStagesCompleted(activeThinking);
-        if (!activeThinking.userToggled) {
-            activeThinking.expanded = false;
-        }
-        renderThinkingView(activeThinking, false, animateCollapse);
-        if (!activeThinking.segmentSaved) {
-            appendThinkingSegment(activeThinking);
-            activeThinking.segmentSaved = true;
-        }
-    }
-
-    private void beginAssistantAnswer() {
-        if (activeAssistantAnswerStarted) {
-            return;
-        }
-        activeAssistantAnswerStarted = true;
-        completeThinkingView();
-    }
-
-    private void markKnownThinkingStagesCompleted(ThinkingViewState thinking) {
-        for (ThinkingStageState stage : thinking.stages.values()) {
-            if (!"failed".equals(stage.status)) {
-                stage.status = "completed";
-            }
-            if ("answer_summary".equals(stage.stage) && stage.text.length() == 0) {
-                stage.text.append("总结答案完成");
-            }
-        }
-    }
-
-    private boolean isThinkingComplete(ThinkingViewState thinking) {
-        if (thinking == null) {
-            return false;
-        }
-        ThinkingStageState answer = thinking.stages.get("answer_summary");
-        return answer != null && "completed".equals(answer.status);
-    }
-
-    private void appendThinkingSegment(ThinkingViewState thinking) {
-        JSONObject value = thinkingToJson(thinking);
+    private void appendThinkingSegment(JSONObject value) {
         if (value.length() == 0) {
             return;
         }
@@ -3324,121 +2811,6 @@ public class ChatActivity extends BaseShopActivity {
             result.put(thinkingSegment);
         }
         return result;
-    }
-
-    private JSONObject thinkingToJson(ThinkingViewState thinking) {
-        JSONObject value = new JSONObject();
-        if (thinking == null || thinking.stages.isEmpty()) {
-            return value;
-        }
-        try {
-            value.put("completed", thinking.completed);
-            JSONArray stages = new JSONArray();
-            for (String key : thinkingStageOrder()) {
-                ThinkingStageState stage = thinking.stages.get(key);
-                if (stage == null) {
-                    continue;
-                }
-                JSONObject item = new JSONObject();
-                item.put("stage", stage.stage);
-                item.put("title", stage.title);
-                item.put("status", stage.status);
-                item.put("text", stage.text.toString());
-                item.put("items", new JSONArray(stage.items.toString()));
-                stages.put(item);
-            }
-            value.put("stages", stages);
-        } catch (Exception ignored) {
-        }
-        return value;
-    }
-
-    private void renderStoredThinking(JSONObject value, LinearLayout parent) {
-        if (value == null || parent == null) {
-            return;
-        }
-        ThinkingViewState thinking = ensureThinkingView(parent, false);
-        thinking.completed = value.optBoolean("completed", true);
-        thinking.expanded = !thinking.completed;
-        JSONArray stages = value.optJSONArray("stages");
-        if (stages != null) {
-            for (int i = 0; i < stages.length(); i++) {
-                JSONObject item = stages.optJSONObject(i);
-                if (item == null) {
-                    continue;
-                }
-                ThinkingStageState stage = new ThinkingStageState();
-                stage.stage = thinkingStageKey(item.optString("stage", ""));
-                stage.title = thinkingStageTitle(stage.stage, item.optString("title", ""));
-                stage.status = item.optString("status", "completed");
-                String text = item.optString("text", "");
-                if (!text.isEmpty()) {
-                    stage.text.append(text);
-                }
-                JSONArray items = item.optJSONArray("items");
-                if (items != null) {
-                    stage.items = items;
-                }
-                thinking.stages.put(stage.stage, stage);
-            }
-        }
-        markKnownThinkingStagesCompleted(thinking);
-        renderThinkingView(thinking);
-    }
-
-    private String[] thinkingStageOrder() {
-        return new String[]{"user_need", "buyer_experience", "answer_summary"};
-    }
-
-    private int thinkingStageIndex(String stage) {
-        String key = thinkingStageKey(stage);
-        String[] order = thinkingStageOrder();
-        for (int i = 0; i < order.length; i++) {
-            if (order[i].equals(key)) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    private String thinkingStageKey(String stage) {
-        if ("buyer_experience".equals(stage) || "answer_summary".equals(stage) || "user_need".equals(stage)) {
-            return stage;
-        }
-        if ("intent".equals(stage) || "query_rewrite".equals(stage)) {
-            return "user_need";
-        }
-        if ("retrieve".equals(stage) || "retrieval".equals(stage) || "tool".equals(stage) || "skill".equals(stage)) {
-            return "buyer_experience";
-        }
-        if ("answer".equals(stage) || "done".equals(stage)) {
-            return "answer_summary";
-        }
-        return "user_need";
-    }
-
-    private String thinkingStageTitle(String stage, String fallback) {
-        if ("buyer_experience".equals(stage)) {
-            return "查询买手团经验";
-        }
-        if ("answer_summary".equals(stage)) {
-            return "总结答案";
-        }
-        return "分析用户需求";
-    }
-
-    private String thinkingStageTextFromEvent(JSONObject event) {
-        if (event == null) {
-            return "";
-        }
-        String[] keys = new String[]{"delta", "text", "content", "summary", "message", "description"};
-        for (String key : keys) {
-            String value = event.optString(key, "");
-            if (value != null && !value.trim().isEmpty()) {
-                return value.trim();
-            }
-        }
-        return "";
     }
 
     private void flushActiveTextSegment() {
@@ -3835,7 +3207,7 @@ public class ChatActivity extends BaseShopActivity {
             }
             String type = segment.optString("type");
             if ("thinking".equals(type)) {
-                messageRenderer.collectHistoricalThinkingSegment(pendingThoughts, segment);
+                thinkingViews.collectHistoricalThinkingSegment(pendingThoughts, segment);
                 continue;
             }
             pendingThoughts = flushHistoricalThinkingPanel(context, pendingThoughts);
@@ -3862,7 +3234,7 @@ public class ChatActivity extends BaseShopActivity {
         if (context == null || context.parent == null || thoughts == null || thoughts.length() == 0) {
             return new JSONArray();
         }
-        return messageRenderer.flushHistoricalThinkingPanel(context.parent, thoughts, chatScroll);
+        return thinkingViews.flushHistoricalThinkingPanel(context.parent, thoughts, chatScroll);
     }
 
     private void renderHistoricalTextSegment(HistoricalMessageRenderContext context, String text) {
