@@ -9,27 +9,19 @@ import (
 )
 
 func (s *productSearchState) prepareDiagnostics() {
-	s.execution = productConstraintExecution(s.sources, s.demand.resolved, s.demand.structured, s.exclusions)
-	effectiveIDs := []string{}
-	for _, exclusion := range s.exclusions {
-		effectiveIDs = appendUnique(effectiveIDs, exclusion.ProductIDs...)
-	}
+	s.execution = productConstraintExecution(s.sources, s.demand.resolved, s.demand.structured)
 	s.diagnostics = map[string]any{
-		"purpose":                             "recommendation",
-		"requested_negative":                  s.args.Negative,
-		"negative":                            s.demand.structured.Negative,
-		"negative_sources":                    s.exclusions,
-		"constraint_status":                   "validated",
-		"negative_applied":                    len(s.dropped.negative) > 0,
-		"effective_excluded_product_ids":      effectiveIDs,
-		"recall_count":                        len(s.candidates),
-		"evidence_scope":                      "bounded_recommendation_recall",
-		"platform_absence_proven":             false,
-		"execution_status":                    s.searchStatus,
-		"requirements":                        s.demand.input.traceValue(),
-		"constraint_execution":                s.execution,
-		"purchase_preference_overrides":       s.overrides,
-		"named_selection_dropped_product_ids": s.dropped.named,
+		"purpose":                 "recommendation",
+		"requested_negative":      s.args.Negative,
+		"negative":                s.demand.structured.Negative,
+		"constraint_status":       "validated",
+		"negative_applied":        len(s.dropped.negative) > 0,
+		"recall_count":            len(s.candidates),
+		"evidence_scope":          "bounded_recommendation_recall",
+		"platform_absence_proven": false,
+		"execution_status":        s.searchStatus,
+		"requirements":            s.demand.input.traceValue(),
+		"constraint_execution":    s.execution,
 	}
 	if s.searchStatus == "degraded" {
 		s.diagnostics["query_error"] = "recall_channel_unavailable"
@@ -43,7 +35,6 @@ func (r *Runtime) rankProductSearch(ctx context.Context, s *productSearchState) 
 	structured.Negative = productSearchArguments{}
 	s.relevance = r.classifyProductSearchRelevanceWithRun(ctx, s.run, s.args.Query, s.rerank.Products, structured, s.args.LLMFilterEnabled)
 	s.relevance.CandidateProductIDs = s.candidateIDs
-	s.relevance.DroppedProductIDs = appendUnique(s.relevance.DroppedProductIDs, s.dropped.named...)
 	filtered := appendUnique(s.dropped.negative, s.dropped.category...)
 	filtered = appendUnique(filtered, s.dropped.price...)
 	s.relevance.DroppedProductIDs = appendUnique(s.relevance.DroppedProductIDs, filtered...)

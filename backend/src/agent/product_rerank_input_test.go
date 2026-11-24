@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -215,7 +216,7 @@ func TestProductRerankStoredSourceAndLegacyEval(t *testing.T) {
 }
 
 func TestProductRerankFailureDisabledAndNegativeGuards(t *testing.T) {
-	for _, mode := range []string{"disabled", "all_disabled", "failure", "failure_no_fallback", "empty_response", "invalid_source", "unverified_negative"} {
+	for _, mode := range []string{"disabled", "all_disabled", "failure", "failure_no_fallback", "empty_response", "invalid_source", "tool_negative"} {
 		t.Run(mode, func(t *testing.T) {
 			r, s, run, requests := rerankInputFixture(t)
 			message := domain.UserMessage{MessageID: run.MessageID, Content: "找运动鞋，预算500以内"}
@@ -240,13 +241,20 @@ func TestProductRerankFailureDisabledAndNegativeGuards(t *testing.T) {
 				})
 			case "invalid_source":
 				message.AccountID = "other_account"
-			case "unverified_negative":
+			case "tool_negative":
 				message.Content = "找运动鞋，预算500以内"
 				raw = `{"query":"运动鞋","negative":{"brands":["Example"]},"llm_filter_enabled":false}`
 			}
 			ctx := withProductUserSources(t.Context(), run, message, nil)
 			obs := rerankSearch(r, ctx, run, raw)
-			if mode == "invalid_source" || mode == "unverified_negative" {
+			if mode == "tool_negative" {
+				if !obs.OK || obs.Result["negative_applied"] != true || obs.Result["result_kind"] != "user_excluded_all" ||
+					!slices.Equal(obs.DroppedProductIDs, []string{"p_shoe"}) || s.calls[toolSearchProducts] != 1 || len(*requests) != 0 {
+					t.Fatal(observationForModel(obs), s.calls, len(*requests))
+				}
+				return
+			}
+			if mode == "invalid_source" {
 				if !obs.OK || obs.Result["negative_applied"] != false || s.calls[toolSearchProducts] != 1 || len(*requests) != 1 {
 					t.Fatal(observationForModel(obs), s.calls, len(*requests))
 				}

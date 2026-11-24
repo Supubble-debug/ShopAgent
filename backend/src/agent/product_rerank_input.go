@@ -101,7 +101,7 @@ func (input productRerankInput) withResolvedRequirements(resolved productRequire
 	}
 	if !emptyProductSearchArguments(structured.Negative) {
 		raw, _ := json.Marshal(structured.Negative)
-		parts = append(parts, "已核验负向约束："+string(raw))
+		parts = append(parts, "本次搜索排除条件："+string(raw))
 	}
 	input.Query = strings.Join(parts, "\n")
 	return input
@@ -111,11 +111,11 @@ func newProductRerankInput(run domain.AgentRun, sources domain.ProductUserSource
 	input := productRerankInput{RecallQuery: query, SourceStatus: "unavailable", HistoryStatus: "not_provided"}
 	if len(sources.History) > 0 {
 		// ProductUserSources carries raw history, not a current-task projection.
-		// Existing verified/corrected negatives are already in structured.Negative;
+		// Current tool exclusions are already in structured.Negative;
 		// do not resurrect generic historical budgets or send unrelated chat.
 		input.HistoryStatus = "insufficient_task_scope"
 	}
-	if validatePreferenceSources(run, sources) != nil {
+	if validateProductUserSources(run, sources) != nil {
 		input.SourceStatus = "invalid"
 	} else if strings.TrimSpace(sources.Current.Content) != "" {
 		if sources.Current.MessageID == "" {
@@ -138,7 +138,7 @@ func newProductRerankInput(run domain.AgentRun, sources domain.ProductUserSource
 		}
 		if !emptyProductSearchArguments(structured.Negative) {
 			raw, _ := json.Marshal(structured.Negative)
-			parts = append(parts, "已核验负向约束："+string(raw))
+			parts = append(parts, "本次搜索排除条件："+string(raw))
 		}
 		input.Query = strings.Join(parts, "\n")
 	}

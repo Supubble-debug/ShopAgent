@@ -239,9 +239,9 @@ func TestPriceOnlyFallbackRetainsPriceAndBrandExclusion(t *testing.T) {
 	for _, mode := range []string{"model", "disabled", "failure"} {
 		r, s, run, requests := rerankInputFixture(t)
 		s.products = []domain.ProductCard{{ProductID: "keep", Name: "运动鞋", Brand: "Other", Price: "500.00"}, {ProductID: "brand", Name: "运动鞋", Brand: "Example", Price: "399.00"}, {ProductID: "high", Name: "运动鞋", Brand: "Other", Price: "500.01"}, {ProductID: "unknown", Name: "运动鞋", Price: ""}}
-		raw := `{"query":"运动鞋","llm_filter_enabled":false}`
+		raw := `{"query":"运动鞋","negative":{"brands":["Example"]},"llm_filter_enabled":false}`
 		if mode == "disabled" {
-			raw = `{"query":"运动鞋","llm_filter_enabled":false,"rerank_model_enabled":false}`
+			raw = `{"query":"运动鞋","negative":{"brands":["Example"]},"llm_filter_enabled":false,"rerank_model_enabled":false}`
 		}
 		if mode == "failure" {
 			r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {

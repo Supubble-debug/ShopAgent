@@ -31,19 +31,19 @@ func TestProductPreferenceSourcesCatalogAndFilteringMySQL(t *testing.T) {
 	run, _ := inquiryRun(t, st, session, "air就算了")
 	// The store fallback reads current user identity plus historical typed product
 	// references. No withProductUserSources test shortcut is used here.
-	r.baseConfig.Models = ModelConfig{APIKey: "offline-only", BaseURL: "http://model.invalid", SmallModel: "test-model", LargeModel: "test-model"}
-	r.llm = NewLLMClient(r.baseConfig.Models)
-	calls := 0
-	preferenceModel(t, r, "exclude", "air", nil, &calls)
-	ctx := withProductPreferenceState(t.Context(), run)
-	for _, negative := range []string{`,"negative":{"terms":["Air"]}`, ``} {
-		observation := r.toolSearchProducts(ctx, run, json.RawMessage(`{"query":"MacBook","llm_filter_enabled":false,"rerank_model_enabled":false`+negative+`}`))
-		if !observation.OK || containsString(observation.ProductIDs, "p_inquiry_air") || !containsString(observation.ProductIDs, "p_inquiry_pro") || !containsString(observation.DroppedProductIDs, "p_inquiry_air") {
+	for _, tc := range []struct {
+		negative string
+		wantAir  bool
+	}{
+		{`,"negative":{"terms":["Air"]}`, false},
+		{`,"negative":{"terms":["Air"]}`, false},
+		{"", true},
+	} {
+		observation := r.toolSearchProducts(t.Context(), run, json.RawMessage(`{"query":"MacBook","llm_filter_enabled":false,"rerank_model_enabled":false`+tc.negative+`}`))
+		if !observation.OK || containsString(observation.ProductIDs, "p_inquiry_air") != tc.wantAir ||
+			!containsString(observation.ProductIDs, "p_inquiry_pro") || containsString(observation.DroppedProductIDs, "p_inquiry_air") == tc.wantAir {
 			t.Fatal(observationForModel(observation))
 		}
-	}
-	if calls != 1 {
-		t.Fatal("retry re-confirmed or lost constraint", calls)
 	}
 	// Same account, different session: persisted originals cannot be substituted.
 	other, err := st.CreateSession(t.Context(), run.AccountID, "isolated different scope")

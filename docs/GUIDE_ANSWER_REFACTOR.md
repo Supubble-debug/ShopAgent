@@ -9,6 +9,12 @@
 3. 导购路线的非工具意图在 `runReactAgent` 无错误退出时执行 `guardPreferenceAnswer`。它收集本轮 observations 中的 `excludedProducts`，跳过仍在最终 `ProductIDs` 中的商品，按商品 ID 去重并合并原因。已有排除说明段落或没有可列出的商品时直接返回。
 4. 需要补充时，`guardPreferenceAnswer` 在已发送的模型正文末尾追加“以下商品因您的选购条件未列入主推”，最多列出五款及其标价、排除原因，并提示其余数量。`emitPreferenceAnswer` 通过同样的两种文本事件发送说明，成功后追加到 `LastText`。追加发送中途出错时，`Runtime.Stream` 用已捕获的正文增量生成终态文本。
 
+## 多轮选购偏好
+
+导购 ReAct 首轮收到本轮问题及同会话近期的原始用户消息。主模型根据对话理解明确排除、软偏好和取消。用户只调整偏好时，主模型可以直接流式确认，也可以按需要发起新的推荐搜索。每次调用 `search_products`，主模型都在 `negative` 中填写仍生效的排除项。用户改口后省略相应项，服务端按本次工具参数筛选。
+
+服务端结合商品目录中登记的品牌别名核对 `brands`，按商品名或商品 ID 匹配 `terms`，按目录类目及其子类目匹配 `categories`，按商品名、标签和卖点中的词匹配 `features`。负向过滤先于正向类目范围和明确单品价格边界，命中的候选不会参与重排或获得挂卡资格。Observation 通过 `negative_applied`、`excluded_product_ids` 和 `dropped_product_ids` 记录执行结果；回答末尾只说明仍在相关类目及预算内的被排除候选。
+
 ## 库存查证工具
 
 ReAct 根据用户意图选择只读工具。涉及场景、人群或选购条件的推荐使用 `search_products`，具体商品、型号或品牌的有货、在售或存在性核对使用 `check_product_stock`。模型为每个待核对对象提供一个 `targets` 条目，明确限定价格时可提供 `min_price_cents` 和 `max_price_cents`。
@@ -20,3 +26,5 @@ ReAct 根据用户意图选择只读工具。涉及场景、人群或选购条�
 [`Runtime.Stream`](../backend/src/agent/runtime.go) 在正常返回后发送最终的 `block_delta`，并在结束时发出带正文、运行状态和生成摘要的 `message_end`。[`executeTextRun`](../backend/src/httpapi/run_output.go) 分批持久化运行事件和按顺序组织的正文、卡片快照，最后提交终态。`subscribeRunOutput` 按事件序号回放，游标落在已压缩区间时发送 `snapshot`。Android 的 `ChatActivity` 用 `text_delta` 追加正文、用结构事件渲染卡片，并用快照恢复当前回答。
 
 现有回归用例覆盖正文保留、两种文本增量的一致性、卡片白名单和排除说明去重，见 [`react_answer_guard_test.go`](../backend/src/agent/react_answer_guard_test.go)。库存证据及其和推荐筛选的关系由 [`product_inquiry_mysql_test.go`](../backend/src/agent/product_inquiry_mysql_test.go) 中的 MySQL 集成用例覆盖。
+
+[偏好回归用例](../backend/src/agent/product_preference_test.go)覆盖目录品牌别名、取消排除后恢复推荐、单独变更偏好的 ReAct 流式回复，以及四类排除参数的匹配。

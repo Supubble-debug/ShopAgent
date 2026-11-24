@@ -22,7 +22,7 @@ func (s *MySQLStore) conversationToolEvidence(ctx context.Context, records []dom
 		byRun[item.RunID] = i
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(records)), ",")
-	rows, err := s.db.QueryContext(ctx, `SELECT trace_event_id,run_id,event_type,status,metadata_json FROM agent_trace_events WHERE account_id=? AND run_id IN (`+placeholders+`) AND ((stage='tools' AND event_type IN ('search_products','search_image_products','check_product_stock')) OR (stage='product.preference' AND event_type='user_edit')) ORDER BY created_at,trace_event_id LIMIT 120`, ids...)
+	rows, err := s.db.QueryContext(ctx, `SELECT trace_event_id,run_id,event_type,status,metadata_json FROM agent_trace_events WHERE account_id=? AND run_id IN (`+placeholders+`) AND stage='tools' AND event_type IN ('search_products','search_image_products','check_product_stock') ORDER BY created_at,trace_event_id LIMIT 120`, ids...)
 	if err != nil {
 		return
 	}
@@ -31,15 +31,6 @@ func (s *MySQLStore) conversationToolEvidence(ctx context.Context, records []dom
 		var event, run, tool, status, raw string
 		if rows.Scan(&event, &run, &tool, &status, &raw) != nil {
 			return
-		}
-		if tool == "user_edit" {
-			var edit struct {
-				Ambiguous bool `json:"ambiguous"`
-			}
-			if json.Unmarshal([]byte(raw), &edit) == nil && status == "ok" {
-				records[byRun[run]].PreferenceEditPending = edit.Ambiguous
-			}
-			continue
 		}
 		var meta struct {
 			Trigger           string   `json:"trigger"`

@@ -63,8 +63,8 @@ func (r *Runtime) resolveLongProductRequirements(ctx context.Context, run domain
 		report.DurationMS = time.Since(started).Milliseconds()
 		report.Error = redactTraceText(report.Error)
 		result.Extraction = &report
-		if result.Status != "resolved" && sources.Current.MessageID != "" && validatePreferenceSources(run, sources) == nil {
-			currentProductPriceForQuery(sources, query, continuationFromContext(ctx)).apply(&result)
+		if result.Status != "resolved" && sources.Current.MessageID != "" && validateProductUserSources(run, sources) == nil {
+			currentProductPriceForQuery(sources, query).apply(&result)
 		}
 	}()
 	enabled := r.boolConfig(ctx, "retrieval.product.rerank.model_enabled", true)

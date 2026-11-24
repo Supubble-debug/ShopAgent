@@ -87,19 +87,18 @@ type UserMessageWithRuns struct {
 }
 
 type ConversationRecord struct {
-	SourceMessageAt       time.Time                  `json:"-"`
-	PreferenceEditPending bool                       `json:"-"`
-	ToolEvidence          []ConversationToolEvidence `json:"tool_evidence,omitempty"`
-	RunID                 string                     `json:"run_id"`
-	SessionID             string                     `json:"session_id"`
-	MessageID             string                     `json:"message_id"`
-	AccountID             string                     `json:"account_id,omitempty"`
-	UserQuery             string                     `json:"user_query"`
-	FinalAnswer           string                     `json:"final_answer"`
-	ProductIDs            []string                   `json:"product_ids,omitempty"`
-	ProductRefs           []ProductCard              `json:"product_refs,omitempty"`
-	CreatedAt             time.Time                  `json:"created_at"`
-	UpdatedAt             time.Time                  `json:"updated_at"`
+	SourceMessageAt time.Time                  `json:"-"`
+	ToolEvidence    []ConversationToolEvidence `json:"tool_evidence,omitempty"`
+	RunID           string                     `json:"run_id"`
+	SessionID       string                     `json:"session_id"`
+	MessageID       string                     `json:"message_id"`
+	AccountID       string                     `json:"account_id,omitempty"`
+	UserQuery       string                     `json:"user_query"`
+	FinalAnswer     string                     `json:"final_answer"`
+	ProductIDs      []string                   `json:"product_ids,omitempty"`
+	ProductRefs     []ProductCard              `json:"product_refs,omitempty"`
+	CreatedAt       time.Time                  `json:"created_at"`
+	UpdatedAt       time.Time                  `json:"updated_at"`
 }
 
 type AgentRun struct {

@@ -114,8 +114,15 @@ func cartMatches(tokens []string, text string) bool {
 	}
 	return true
 }
+
+// Keep conditional, quoted, interrogative and tentative writes out of the
+// deterministic cart path. Shopping preference tools do not use this guard.
+func nonAffirmativeCartRequest(text string) bool {
+	return isQuestionOrReported(text) || containsAny(text, []string{"如果", "假如", "要是", "除非", "尽量", "最好", "优先", "倾向", "不太想"})
+}
+
 func cartPositive(q string) bool {
-	if ((strings.Contains(q, "刚才") || strings.Contains(q, "之前")) && cartAddRequest(q) && !cartCurrentDirective.MatchString(strings.TrimSpace(q))) || preferenceModality(q) != "" || cartPastCommand.MatchString(strings.TrimSpace(q)) || cartCompletedAdd.MatchString(strings.TrimSpace(q)) || containsAny(q, []string{"不要", "别加", "不加", "取消", "示例", "例如", "比如", "已经", "说过", "能否", "能不能", "可不可以", "如何", "怎么", "不用", "不是", "除了", "不选", "还是", "或者", "任选", "随便"}) {
+	if ((strings.Contains(q, "刚才") || strings.Contains(q, "之前")) && cartAddRequest(q) && !cartCurrentDirective.MatchString(strings.TrimSpace(q))) || nonAffirmativeCartRequest(q) || cartPastCommand.MatchString(strings.TrimSpace(q)) || cartCompletedAdd.MatchString(strings.TrimSpace(q)) || containsAny(q, []string{"不要", "别加", "不加", "取消", "示例", "例如", "比如", "已经", "说过", "能否", "能不能", "可不可以", "如何", "怎么", "不用", "不是", "除了", "不选", "还是", "或者", "任选", "随便"}) {
 		return false
 	}
 	return true
@@ -228,7 +235,7 @@ func (r *Runtime) cartContinuation(ctx context.Context, run domain.AgentRun, q s
 	hint := sourceHint.History[len(sourceHint.History)-1]
 	answerHint := hint.FinalAnswer
 	if answerHint == "" {
-		if scope, ok := productUserScopeForRun(ctx, run); ok && scope.hasSources {
+		if _, ok := productUserScopeForRun(ctx, run); ok {
 			return false
 		}
 		previous, ok := r.store.GetAgentRun(ctx, run.AccountID, hint.RunID)

@@ -10,10 +10,10 @@ import (
 var explicitProductRequirement = regexp.MustCompile(`必须|务必|一定要|硬性要求|硬要求|只能`)
 var onlyMandatoryPrice = regexp.MustCompile(`^(?:(?:预算|价格|价位|单价)\s*)?(?:必须|务必|一定要)(?:(?:预算|价格|价位|单价|控制在|保持在|在|为|是|不超过|不能超过|不得超过|不高于|不低于|至少|最多)\s*)*[¥￥]?` + priceNumber + `(?:元|块|人民币)?(?:以内|以下|之内|以上|封顶)?$`)
 
-func productPriceOrContinuationClause(text string) bool {
-	// An unrestricted brand clause is not a product exclusion. This only
-	// avoids unrelated extraction; it never revokes historical exclusions.
-	return containsString([]string{"预算不限", "不限预算", "不限制预算", "没有预算上限", "取消预算", "撤销预算", "取消价格限制", "价格不限", "不设上限", "不封顶", "其他要求不变", "其它要求不变", "预算不变", "品牌不限", "不限品牌"}, strings.TrimSpace(text))
+func isQuestionOrReported(text string) bool {
+	return strings.ContainsAny(text, "?？“”\"") || strings.HasSuffix(strings.TrimRight(strings.TrimSpace(text), "。！!"), "吗") ||
+		strings.HasSuffix(strings.TrimSpace(text), "呢") ||
+		containsAny(text, []string{"你说", "他说", "她说", "有人说", "据说", "助手说"})
 }
 
 // This recognizes explicit mandatory wording only to disclose missing
@@ -51,7 +51,7 @@ func unverifiedProductRequirements(sources domain.ProductUserSources, resolved p
 	for _, source := range texts {
 		for _, raw := range strings.FieldsFunc(source.Quote, func(r rune) bool { return strings.ContainsRune("，,。；;\n", r) }) {
 			clause := strings.TrimSpace(raw)
-			if !explicitProductRequirement.MatchString(clause) || onlyMandatoryPrice.MatchString(clause) || preferenceModality(clause) == "question" || preferenceModality(clause) == "reported" || containsAny(clause, []string{"不必", "不必须", "不一定要", "不再要求", "取消", "无需"}) {
+			if !explicitProductRequirement.MatchString(clause) || onlyMandatoryPrice.MatchString(clause) || isQuestionOrReported(clause) || containsAny(clause, []string{"不必", "不必须", "不一定要", "不再要求", "取消", "无需"}) {
 				continue
 			}
 			key := source.MessageID + "\n" + clause
@@ -65,7 +65,7 @@ func unverifiedProductRequirements(sources domain.ProductUserSources, resolved p
 	return out
 }
 
-func productConstraintExecution(sources domain.ProductUserSources, resolved productRequirementResolution, structured productSearchStructuredArguments, exclusions []userExclusion) map[string]any {
+func productConstraintExecution(sources domain.ProductUserSources, resolved productRequirementResolution, structured productSearchStructuredArguments) map[string]any {
 	unverified := unverifiedProductRequirements(sources, resolved)
 	for i := range unverified {
 		unverified[i].Quote = redactTraceText(unverified[i].Quote)
@@ -78,9 +78,9 @@ func productConstraintExecution(sources domain.ProductUserSources, resolved prod
 		"semantic_constraints":              structured.Constraints,
 		"semantic_requirements_status":      "ranking_only_not_satisfaction_verification",
 		"unverified_mandatory_requirements": unverified,
-		"exclusion_status":                  "source_validated_execution_reported_separately",
-		"exclusion_rules":                   len(exclusions),
-		"exclusion_verification_scope":      "intent_and_catalog_identity_or_literal_text_not_physical_properties",
+		"exclusion_status":                  "tool_arguments_matched_against_catalog",
+		"exclusion_rules":                   len(structured.Negative.Brands) + len(structured.Negative.Terms) + len(structured.Negative.Categories) + len(structured.Negative.Features),
+		"exclusion_verification_scope":      "catalog_identity_or_literal_text_not_physical_properties",
 		"all_requirements_verified":         false,
 	}
 }

@@ -56,13 +56,13 @@ const productRequirementsPrompt = `你是电商选购任务的有效需求选择
 
 func (r *Runtime) resolveProductRequirements(ctx context.Context, run domain.AgentRun, sources domain.ProductUserSources, query string, modelOverride *bool, work *rerankWork) productRequirementResolution {
 	result := productRequirementResolution{Status: "current_only", PriceStatus: "not_provided"}
-	if validatePreferenceSources(run, sources) != nil || sources.Current.MessageID == "" {
+	if validateProductUserSources(run, sources) != nil || sources.Current.MessageID == "" {
 		result.Status = "source_unavailable"
 		result.PriceStatus = "source_unavailable"
 		return result
 	}
 	if r.configs != nil && r.llm != nil && r.needsLongRequirements(ctx, sources, query, modelOverride, work) {
-		state := preferenceState(ctx, run)
+		state := requirementCache(ctx, run)
 		if state != nil {
 			if cached, ok := state.cachedRequirements(sources, query); ok {
 				return cached
@@ -74,21 +74,7 @@ func (r *Runtime) resolveProductRequirements(ctx context.Context, run domain.Age
 		}
 		return result
 	}
-	task := continuationFromContext(ctx)
-	if task.simple {
-		resolved := productRequirementResolution{Status: "resolved", Anchor: task.anchor.MessageID}
-		anchorText := firstNonEmpty(task.requests[task.anchor.MessageID], task.anchor.UserQuery)
-		for _, clause := range monetaryClause.Split(anchorText, -1) {
-			message := domain.UserMessage{MessageID: task.anchor.MessageID, Content: clause}
-			if strings.TrimSpace(clause) != "" && len(standaloneProductPreferenceEdit(message, task.anchor.RunID)) == 0 {
-				resolved.Facts = append(resolved.Facts, productRequirementFact{MessageID: task.anchor.MessageID, Field: "other", Quote: clause})
-			}
-		}
-		if err := validateProductRequirementsForTask(&resolved, sources, task); err == nil {
-			return resolved
-		}
-	}
-	currentPrice := currentProductPriceForQuery(sources, query, task)
+	currentPrice := currentProductPriceForQuery(sources, query)
 	currentPrice.apply(&result)
 	multipleBudgets := multipleProductBudgets(sources.Current.Content)
 	currentCorrection := containsAny(sources.Current.Content, []string{"改成", "改为", "换成", "不再", "撤销", "原来", "以前"})
@@ -108,12 +94,12 @@ func (r *Runtime) resolveProductRequirements(ctx context.Context, run domain.Age
 		hasHistoricalBudget = hasHistoricalBudget || productBudgetMention(h.UserQuery)
 	}
 	// Preserve the existing no-rerank-model path: do not add semantic calls for
-	// history used only by the already independent exclusion/identity guard.
+	// history that search and recommendation can use independently.
 	if !modelEnabled && !hasHistoricalBudget && !multipleBudgets && !requirementFollowup(sources.Current.Content) {
 		result.Status = "history_unresolved"
 		return result
 	}
-	state := preferenceState(ctx, run)
+	state := requirementCache(ctx, run)
 	if state != nil {
 		if cached, ok := state.cachedRequirements(sources, query); ok {
 			return cached
@@ -126,10 +112,6 @@ func (r *Runtime) resolveProductRequirements(ctx context.Context, run domain.Age
 			rows = append(rows, map[string]string{"message_id": h.MessageID, "content": h.UserQuery})
 		}
 		input := map[string]any{"history_oldest_first": rows, "current": map[string]string{"message_id": sources.Current.MessageID, "content": sources.Current.Content}, "recall_query": query}
-		if task.object != "" {
-			input["confirmed_task"] = map[string]string{"category": task.object, "source_message_id": task.anchor.MessageID}
-			input["price_edit_rule"] = "围绕已确认任务补齐历史缺项。独立金额是目标价；改金额而未重述比较方式时，保留原任务的比较方式，并引用本轮更正原文。"
-		}
 		body, _ := json.Marshal(input)
 		// Keep all sources intact; the normal model budget also applies. No tail
 		// clipping and no unbounded retries if this projection cannot be made.
@@ -152,7 +134,7 @@ func (r *Runtime) resolveProductRequirements(ctx context.Context, run domain.Age
 					if object := currentProductRecommendationObject(sources.Current.Content, query); proposed.Status == "resolved" && object != "" {
 						proposed.Facts = append(proposed.Facts, productRequirementFact{MessageID: sources.Current.MessageID, Field: "category", Quote: object})
 					}
-					err = validateProductRequirementsForTask(&proposed, sources, task)
+					err = validateProductRequirements(&proposed, sources)
 				}
 				if err == nil {
 					if proposed.Status == "resolved" {
@@ -231,10 +213,6 @@ func hasIndependentCurrentPrice(current domain.UserMessage, price productPriceIn
 }
 
 func validateProductRequirements(result *productRequirementResolution, sources domain.ProductUserSources) error {
-	return validateProductRequirementsForTask(result, sources, preferenceContinuation{})
-}
-
-func validateProductRequirementsForTask(result *productRequirementResolution, sources domain.ProductUserSources, task preferenceContinuation) error {
 	productPriceIntent{status: "not_provided"}.apply(result)
 	if result.Status == "ambiguous" {
 		result.Facts = nil
@@ -250,9 +228,6 @@ func validateProductRequirementsForTask(result *productRequirementResolution, so
 		}
 	}
 	texts[sources.Current.MessageID], order[sources.Current.MessageID] = sources.Current.Content, len(sources.History)
-	if task.object != "" && !result.LongInput {
-		result.Anchor = task.anchor.MessageID
-	}
 	if _, ok := texts[result.Anchor]; !ok {
 		return errors.New("unknown_requirement_task_anchor")
 	}
@@ -270,8 +245,7 @@ func validateProductRequirementsForTask(result *productRequirementResolution, so
 	for _, f := range result.Facts {
 		text, ok := texts[f.MessageID]
 		if !ok || !fields[f.Field] || strings.TrimSpace(f.Quote) == "" || !strings.Contains(text, f.Quote) {
-			// Brand exclusions are independently resolved against original user
-			// messages before this projection. An optional history quote or an
+			// An optional history quote or an
 			// inaccurate current budget quote cannot invalidate an independently
 			// scoped, explicit current request whose verbatim price is restored below.
 			if !result.LongInput && independentPrice && (f.MessageID != sources.Current.MessageID || f.Field == "budget") {
@@ -308,7 +282,7 @@ func validateProductRequirementsForTask(result *productRequirementResolution, so
 			}
 		}
 		multiTask := multipleProductBudgets(sources.Current.Content) || containsAny(sources.Current.Content, []string{"另外", "另一个", "另一件", "分别", "各买", "同时买", "再买", "还要买"})
-		if !selectedCurrentPrice && multiTask && currentCategory && task.object == "" {
+		if !selectedCurrentPrice && multiTask && currentCategory {
 			return errors.New("current_price_task_coverage_unverified")
 		}
 		if !selectedCurrentPrice && !multiTask {
@@ -317,7 +291,7 @@ func validateProductRequirementsForTask(result *productRequirementResolution, so
 			// without “另外”. Do not broaden a selected task's boundary from it.
 			openingPrice := parseProductPrice(opening, "")
 			openingPriceLinked := currentCategory && currentProductRecommendationObject(sources.Current.Content, currentObject) != "" && openingPrice.status != "not_provided" && openingPrice.status != "unverified"
-			if task.object != "" || openingPriceLinked || sameSelectedPrice || inlinePriceLinked || independentPrice && result.Anchor == sources.Current.MessageID || genericPriceClause && (currentCategory || matchingCategory || result.Anchor == sources.Current.MessageID || requirementFollowup(sources.Current.Content)) {
+			if openingPriceLinked || sameSelectedPrice || inlinePriceLinked || independentPrice && result.Anchor == sources.Current.MessageID || genericPriceClause && (currentCategory || matchingCategory || result.Anchor == sources.Current.MessageID || requirementFollowup(sources.Current.Content)) {
 				result.Facts = append(append([]productRequirementFact(nil), result.Facts...), productRequirementFact{MessageID: sources.Current.MessageID, Field: "budget", Quote: sources.Current.Content})
 			} else {
 				return errors.New("current_price_task_coverage_unverified")
@@ -390,7 +364,7 @@ func validateProductRequirementsForTask(result *productRequirementResolution, so
 		}
 		price.apply(result)
 	} else {
-		mergeProductPrice(result, sources, verified, task)
+		mergeProductPrice(result, sources, verified)
 	}
 	// Only task-selected source quotes can create a historical price boundary.
 	// The full current message can also mention another task's budget; never
@@ -400,7 +374,7 @@ func validateProductRequirementsForTask(result *productRequirementResolution, so
 
 // Merge price by source chronology after task and quote verification. A bare
 // correction inherits only the comparison, never a previous amount.
-func mergeProductPrice(result *productRequirementResolution, sources domain.ProductUserSources, verified []productRequirementFact, task preferenceContinuation) {
+func mergeProductPrice(result *productRequirementResolution, sources domain.ProductUserSources, verified []productRequirementFact) {
 	price := productPriceIntent{status: "not_provided"}
 	quotes := map[string][]productRequirementFact{}
 	for _, f := range verified {
@@ -426,9 +400,6 @@ func mergeProductPrice(result *productRequirementResolution, sources domain.Prod
 		return chosen
 	}
 	current := selectedPrice(sources.Current.Content, sources.Current.MessageID, result.Facts)
-	if task.object != "" && !multipleProductBudgets(sources.Current.Content) {
-		current = taskProductPrice(sources.Current.Content, sources.Current.MessageID)
-	}
 	inTask := false
 	for _, h := range sources.History {
 		isAnchor := h.MessageID == result.Anchor
@@ -437,13 +408,7 @@ func mergeProductPrice(result *productRequirementResolution, sources domain.Prod
 			continue
 		}
 		next := selectedPrice(h.UserQuery, h.MessageID, quotes[h.MessageID])
-		if task.object != "" {
-			if quote, requested := task.requests[h.MessageID]; requested {
-				next = taskProductPrice(firstNonEmpty(quote, h.UserQuery), h.MessageID)
-			} else if currentProductGenericPriceClauses(h.UserQuery) {
-				next = taskProductPrice(h.UserQuery, h.MessageID)
-			}
-		} else if current.amend && isAnchor && next.status == "not_provided" && !multipleProductBudgets(h.UserQuery) {
+		if current.amend && isAnchor && next.status == "not_provided" && !multipleProductBudgets(h.UserQuery) {
 			// The selector may omit the superseded amount altogether. The
 			// verified same-task anchor still supplies its comparison.
 			next = parseProductPrice(h.UserQuery, h.MessageID)
@@ -457,15 +422,6 @@ func mergeProductPrice(result *productRequirementResolution, sources domain.Prod
 			result.Facts[i].Quote = price.quote
 		}
 	}
-}
-
-func taskProductPrice(text, messageID string) productPriceIntent {
-	price := parseProductPrice(text, messageID)
-	if price.amount != nil && price.bounds == nil && !containsAny(price.quote, []string{"左右", "大概", "大约", "尽量", "最好"}) {
-		text = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(text), "。！!"))
-		price.amend = price.amend || productPriceAmount.FindString(text) == text
-	}
-	return price
 }
 
 func amendProductPrice(prior, current productPriceIntent) productPriceIntent {
@@ -511,7 +467,7 @@ func (resolved productRequirementResolution) groundConstraints(current string, p
 	filter := func(values []string) []string {
 		out := []string{}
 		for _, value := range values {
-			if exactPreferenceTerm(evidence, value) {
+			if containsCatalogTerm(evidence, value) {
 				out = append(out, value)
 			} else {
 				removed = appendUnique(removed, value)
@@ -608,11 +564,11 @@ func productBudgetFromText(text, messageID string) *productPriceConstraint {
 
 // Use only a price that can be read directly from the current user message
 // when the history projection is unavailable.
-func currentProductPriceForQuery(sources domain.ProductUserSources, query string, task preferenceContinuation) productPriceIntent {
+func currentProductPriceForQuery(sources domain.ProductUserSources, query string) productPriceIntent {
 	current := sources.Current
 	price := parseProductPrice(current.Content, current.MessageID)
 	if price.amend || multipleProductBudgets(current.Content) || price.bounds != nil && len(sources.History) > 0 &&
-		!hasIndependentCurrentPrice(current, price, query, task.object != "") {
+		!hasIndependentCurrentPrice(current, price, query, false) {
 		return productPriceIntent{status: "unverified"}
 	}
 	return price
@@ -802,75 +758,4 @@ func productRequirementCacheKey(sources domain.ProductUserSources, query string)
 
 // The requirement selector can flag incompatible historical requests even
 // when the current shopper has already stated a complete selection and a
-// verified exclusion. Only independently scoped facts can survive that miss.
-func preferExplicitCurrentRequirements(sources domain.ProductUserSources, categories []domain.Category, query string, exclusions []userExclusion, resolved productRequirementResolution) (productRequirementResolution, bool) {
-	current := sources.Current.Content
-	if resolved.Status != "ambiguous" || resolved.LongInput || requirementFollowup(current) ||
-		preferenceModality(current) == "question" || preferenceModality(current) == "conditional" || preferenceModality(current) == "reported" ||
-		multipleProductBudgets(current) {
-		return resolved, false
-	}
-	currentExclusion := false
-	for _, rule := range exclusions {
-		if rule.MessageID == sources.Current.MessageID && rule.Scope == "" {
-			currentExclusion = true
-			break
-		}
-	}
-	object := preferenceTaskObject(current, nil, categories)
-	queryScope := productCategoryScopeForQuery(categories, query)
-	if !currentExclusion || queryScope.Status != "known_catalog_category_checked" || !sameShoppingObject(object, queryScope.Object, categories) {
-		return resolved, false
-	}
-	recipient, separate, replaceTask, opening := purchaseTaskOpening(current)
-	for _, clause := range taskListSeparator.Split(opening, -1) {
-		if taskPurpose.MatchString(strings.TrimSpace(clause)) {
-			continue
-		}
-		other := preferenceTaskObject("推荐"+clause, nil, categories)
-		if other != "" && !sameShoppingObject(other, object, categories) {
-			return resolved, false
-		}
-	}
-	fallback := productRequirementResolution{Status: "resolved", Anchor: sources.Current.MessageID,
-		Facts: []productRequirementFact{{MessageID: sources.Current.MessageID, Field: "other", Quote: current}},
-	}
-	parseProductPrice(current, sources.Current.MessageID).apply(&fallback)
-	if fallback.PriceStatus == "unverified" {
-		return resolved, false
-	}
-	var task preferenceContinuation
-	if !separate && !replaceTask {
-		purpose := shoppingTaskPurpose(current)
-		for _, prior := range recentPreferenceTasks(sources.History, categories) {
-			if !prior.matches(object, recipient, purpose, categories) || recipient != "" && prior.recipient != recipient {
-				continue
-			}
-			if task.object != "" {
-				// Material unresolved task scope stays a clarification.
-				return resolved, false
-			}
-			task = prior
-		}
-	}
-	if task.object != "" {
-		fallback.Anchor = task.anchor.MessageID
-		mergeProductPrice(&fallback, sources, fallback.Facts, task)
-		if shoppingTaskPurpose(current) == "" {
-			for i := len(task.history) - 1; i >= 0; i-- {
-				h := task.history[i]
-				found := false
-				for _, clause := range monetaryClause.Split(h.UserQuery, -1) {
-					if taskPurpose.MatchString(strings.TrimSpace(clause)) {
-						fallback.Facts = append(fallback.Facts, productRequirementFact{MessageID: h.MessageID, Field: "scenario", Quote: clause})
-						found = true
-					}
-				}
-				if found {
-					break
-				}
-			}
-		}
-	}
-	return fallback, true
-}
+// other filters. Only independently scoped facts can survive that miss.

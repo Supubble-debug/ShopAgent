@@ -101,8 +101,8 @@ func TestProductSearchBehaviorBaseline(t *testing.T) {
 					body, _ := json.Marshal(productRequirementResolution{Status: "resolved", Anchor: "old", Facts: facts})
 					return productProjectionResponse(string(body)), nil
 				}
-				// No unmocked network request is allowed, including semantic preference checks.
-				return productProjectionResponse(`{"claim":{"action":"none","source_message_id":"message","quote":"` + tc.text + `"},"action":"none","source_message_id":"message","quote":"` + tc.text + `"}`), nil
+				t.Fatalf("unexpected model call: %s", system)
+				return nil, nil
 			})
 			var history []domain.ConversationRecord
 			if tc.history {
@@ -119,7 +119,11 @@ func TestProductSearchBehaviorBaseline(t *testing.T) {
 				if tc.mode == "inventory_failure" {
 					obs = r.toolCheckProductStock(ctx, mustStockArguments([]string{"华为手机"}))
 				} else {
-					obs = rerankSearch(r, ctx, run, `{"query":"手机","llm_filter_enabled":false}`)
+					raw := `{"query":"手机","llm_filter_enabled":false}`
+					if tc.history && tc.name != "revoke_brand" {
+						raw = `{"query":"手机","llm_filter_enabled":false,"negative":{"brands":["苹果"]}}`
+					}
+					obs = rerankSearch(r, ctx, run, raw)
 				}
 				answer := reactRunResult{LastText: "固定模拟模型正文", Observations: []toolObservation{obs}, ProductIDs: obs.ProductIDs, FinalBlocks: blocksFromReact(reactAction{Type: "final"}, obs.ProductIDs, obs.ChunkIDs)}
 				var answerEvents []domain.SSEEvent

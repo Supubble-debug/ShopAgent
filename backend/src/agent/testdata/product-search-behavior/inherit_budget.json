@@ -30,7 +30,7 @@
             "product_id: huawei_low\nname: 华为手机青春版\nbrand: Huawei 华为\nprice: 2800\ncategory_id: \nmerchant: \nstock_status: in_stock\nmerchant_id: \nrisk_notes: \nsource: 商家商品字段自述；不是独立性能核验\ndetail_status: capability_unavailable_card_only",
             "product_id: huawei_high\nname: 华为手机旗舰版\nbrand: Huawei 华为\nprice: 4800\ncategory_id: \nmerchant: \nstock_status: in_stock\nmerchant_id: \nrisk_notes: \nsource: 商家商品字段自述；不是独立性能核验\ndetail_status: capability_unavailable_card_only"
           ],
-          "query": "本轮用户原文：换一款，预算不变。\n召回关键词：手机\n继承的有效需求（category）：手机\n以下结构化条件已经按有效用户来源核对；不得重新采用被更正或撤销的条件。\n候选必须通过的价格边界：当前标价不超过5000.00元\n已核验负向约束：{\"brands\":[\"apple\"],\"terms\":[\"苹果\"]}"
+          "query": "本轮用户原文：换一款，预算不变。\n召回关键词：手机\n继承的有效需求（category）：手机\n以下结构化条件已经按有效用户来源核对；不得重新采用被更正或撤销的条件。\n候选必须通过的价格边界：当前标价不超过5000.00元\n本次搜索排除条件：{\"brands\":[\"苹果\"]}"
         },
         "model": "qwen3-vl-rerank",
         "parameters": {
@@ -59,40 +59,27 @@
         },
         {
           "part": {
-            "content": "手机，标价 ¥2500（此前提出的“不要苹果”）",
+            "content": "手机，标价 ¥2500（品牌“苹果”）\n如果想重",
             "type": "text"
           },
           "run_id": "run",
           "type": "content_delta"
         },
         {
-          "delta": "手机，标价 ¥2500（此前提出的“不要苹果”）",
+          "delta": "手机，标价 ¥2500（品牌“苹果”）\n如果想重",
           "run_id": "run",
           "type": "text_delta"
         },
         {
           "part": {
-            "content": "\n如果想重新考虑其中一款，可以直接告诉我商品名称",
+            "content": "新考虑其中一款，可以直接告诉我商品名称。",
             "type": "text"
           },
           "run_id": "run",
           "type": "content_delta"
         },
         {
-          "delta": "\n如果想重新考虑其中一款，可以直接告诉我商品名称",
-          "run_id": "run",
-          "type": "text_delta"
-        },
-        {
-          "part": {
-            "content": "。",
-            "type": "text"
-          },
-          "run_id": "run",
-          "type": "content_delta"
-        },
-        {
-          "delta": "。",
+          "delta": "新考虑其中一款，可以直接告诉我商品名称。",
           "run_id": "run",
           "type": "text_delta"
         }
@@ -101,7 +88,7 @@
         "huawei_high",
         "huawei_low"
       ],
-      "answer_text": "固定模拟模型正文\n\n以下商品因您的选购条件未列入主推：\n- 苹果手机，标价 ¥2500（此前提出的“不要苹果”）\n如果想重新考虑其中一款，可以直接告诉我商品名称。",
+      "answer_text": "固定模拟模型正文\n\n以下商品因您的选购条件未列入主推：\n- 苹果手机，标价 ¥2500（品牌“苹果”）\n如果想重新考虑其中一款，可以直接告诉我商品名称。",
       "blocks": [],
       "cards": [
         {
@@ -164,8 +151,8 @@
           "constraint_execution": {
             "all_requirements_verified": false,
             "exclusion_rules": 1,
-            "exclusion_status": "source_validated_execution_reported_separately",
-            "exclusion_verification_scope": "intent_and_catalog_identity_or_literal_text_not_physical_properties",
+            "exclusion_status": "tool_arguments_matched_against_catalog",
+            "exclusion_verification_scope": "catalog_identity_or_literal_text_not_physical_properties",
             "positive_hard_filter_capabilities": [
               "price"
             ],
@@ -183,7 +170,6 @@
           },
           "constraint_status": "validated",
           "constraints": {},
-          "effective_excluded_product_ids": [],
           "evidence_scope": "bounded_recommendation_recall",
           "excluded_count": 1,
           "excluded_product_ids": [
@@ -232,36 +218,22 @@
               "stock_status": "in_stock"
             }
           ],
-          "named_selection_dropped_product_ids": [],
           "negative": {
             "brands": [
-              "apple"
-            ],
-            "terms": [
               "苹果"
             ]
           },
           "negative_applied": true,
-          "negative_sources": [
-            {
-              "action": "exclude",
-              "catalog_brand_alias_labels": [
-                "Apple 苹果"
-              ],
-              "quote": "不要苹果",
-              "source_message_id": "old",
-              "source_run_id": "old-run",
-              "speaker": "user",
-              "value": "苹果"
-            }
-          ],
           "platform_absence_proven": false,
-          "purchase_preference_overrides": null,
           "purpose": "recommendation",
           "recall_count": 4,
           "relevance_allowed_count": 2,
           "relevance_dropped_count": 0,
-          "requested_negative": {},
+          "requested_negative": {
+            "brands": [
+              "苹果"
+            ]
+          },
           "requirements": {
             "active_requirements": {
               "facts": [
@@ -287,7 +259,7 @@
             },
             "history_status": "resolved_task_requirements",
             "recall_query": "手机",
-            "requirements_text": "本轮用户原文：换一款，预算不变。\n召回关键词：手机\n继承的有效需求（category）：手机\n以下结构化条件已经按有效用户来源核对；不得重新采用被更正或撤销的条件。\n候选必须通过的价格边界：当前标价不超过5000.00元\n已核验负向约束：{\"brands\":[\"apple\"],\"terms\":[\"苹果\"]}",
+            "requirements_text": "本轮用户原文：换一款，预算不变。\n召回关键词：手机\n继承的有效需求（category）：手机\n以下结构化条件已经按有效用户来源核对；不得重新采用被更正或撤销的条件。\n候选必须通过的价格边界：当前标价不超过5000.00元\n本次搜索排除条件：{\"brands\":[\"苹果\"]}",
             "source_message_id": "message",
             "source_status": "trusted_current_message"
           },
@@ -296,8 +268,8 @@
             "constraint_execution": {
               "all_requirements_verified": false,
               "exclusion_rules": 1,
-              "exclusion_status": "source_validated_execution_reported_separately",
-              "exclusion_verification_scope": "intent_and_catalog_identity_or_literal_text_not_physical_properties",
+              "exclusion_status": "tool_arguments_matched_against_catalog",
+              "exclusion_verification_scope": "catalog_identity_or_literal_text_not_physical_properties",
               "positive_hard_filter_capabilities": [
                 "price"
               ],
@@ -343,10 +315,10 @@
               "fixed_instruction_and_margin_included": true,
               "max_document_tokens_estimate": 413,
               "method": "serialized_utf8_bytes_plus_25pct_and_framing",
-              "query_bytes": 356,
-              "query_tokens_estimate": 528,
-              "repeated_query_request_tokens_estimate": 2801,
-              "source_text_bytes": 889,
+              "query_bytes": 341,
+              "query_tokens_estimate": 504,
+              "repeated_query_request_tokens_estimate": 2753,
+              "source_text_bytes": 874,
               "status": "estimated_within_limits"
             },
             "requirements": {
@@ -374,7 +346,7 @@
               },
               "history_status": "resolved_task_requirements",
               "recall_query": "手机",
-              "requirements_text": "本轮用户原文：换一款，预算不变。\n召回关键词：手机\n继承的有效需求（category）：手机\n以下结构化条件已经按有效用户来源核对；不得重新采用被更正或撤销的条件。\n候选必须通过的价格边界：当前标价不超过5000.00元\n已核验负向约束：{\"brands\":[\"apple\"],\"terms\":[\"苹果\"]}",
+              "requirements_text": "本轮用户原文：换一款，预算不变。\n召回关键词：手机\n继承的有效需求（category）：手机\n以下结构化条件已经按有效用户来源核对；不得重新采用被更正或撤销的条件。\n候选必须通过的价格边界：当前标价不超过5000.00元\n本次搜索排除条件：{\"brands\":[\"苹果\"]}",
               "source_message_id": "message",
               "source_status": "trusted_current_message"
             },

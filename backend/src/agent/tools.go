@@ -121,6 +121,7 @@ type productSearchArguments struct {
 	Brands     []string `json:"brands,omitempty"`
 	Terms      []string `json:"terms,omitempty"`
 	Categories []string `json:"categories,omitempty"`
+	Features   []string `json:"features,omitempty"`
 }
 
 type productSearchStructuredArguments struct {
@@ -1331,11 +1332,12 @@ func normalizeProductSearchArgument(input productSearchArguments) productSearchA
 		Brands:     uniqueNonEmpty(input.Brands),
 		Terms:      uniqueNonEmpty(input.Terms),
 		Categories: uniqueNonEmpty(input.Categories),
+		Features:   uniqueNonEmpty(input.Features),
 	}
 }
 
 func emptyProductSearchArguments(input productSearchArguments) bool {
-	return len(input.Brands) == 0 && len(input.Terms) == 0 && len(input.Categories) == 0
+	return len(input.Brands) == 0 && len(input.Terms) == 0 && len(input.Categories) == 0 && len(input.Features) == 0
 }
 
 type productRerankResult struct {
@@ -1673,28 +1675,8 @@ func rerankQuery(query string, structured productSearchStructuredArguments) stri
 }
 
 func filterProductsByStructuredNegative(products []domain.ProductCard, negative productSearchArguments) ([]domain.ProductCard, []string) {
-	if len(products) == 0 || emptyProductSearchArguments(negative) {
-		return products, nil
-	}
-	terms := append(append([]string{}, negative.Brands...), append(negative.Terms, negative.Categories...)...)
-	allowed := make([]domain.ProductCard, 0, len(products))
-	dropped := make([]string, 0)
-	for _, product := range products {
-		text := strings.ToLower(productSearchText(product))
-		blocked := false
-		for _, term := range terms {
-			if strings.TrimSpace(term) != "" && exactPreferenceTerm(text, term) {
-				blocked = true
-				break
-			}
-		}
-		if blocked {
-			dropped = append(dropped, product.ProductID)
-			continue
-		}
-		allowed = append(allowed, product)
-	}
-	return allowed, dropped
+	kept, dropped, _ := newProductNegativeFilter(negative, nil, nil).apply(products)
+	return kept, dropped
 }
 
 func productRelevanceTerms(query string, genericConfig string) []string {

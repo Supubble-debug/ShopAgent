@@ -132,12 +132,19 @@ func (o *toolArgumentObject) productConstraints(name string) productSearchArgume
 	if !exists {
 		return productSearchArguments{}
 	}
-	child := decodeToolArgumentObject(raw, []string{"brands", "terms", "categories"}, false, name)
+	fields := []string{"brands", "terms", "categories"}
+	if name == "negative" {
+		fields = append(fields, "features")
+	}
+	child := decodeToolArgumentObject(raw, fields, false, name)
 	result := productSearchArguments{}
 	if child.err == nil {
 		result.Brands = child.stringListField("brands", 20, 64)
 		result.Terms = child.stringListField("terms", 20, 128)
 		result.Categories = child.stringListField("categories", 20, 128)
+		if name == "negative" {
+			result.Features = child.stringListField("features", 20, 128)
+		}
 	}
 	if child.err != nil {
 		o.err = child.err

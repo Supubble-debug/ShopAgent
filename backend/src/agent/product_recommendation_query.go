@@ -34,7 +34,7 @@ func managesRecommendationSearch(plan runPlan) bool {
 var recommendationPricePrefix = regexp.MustCompile(`^(?:预算\s*)?[¥￥]?\s*` + priceNumber + `\s*(?:元|块钱?)?\s*(?:以内|以下|之内|封顶)\s*的?\s*`)
 var recommendationPriceSuffix = regexp.MustCompile(`\s*(?:预算\s*)?[¥￥]?\s*` + priceNumber + `\s*(?:元|块钱?)?\s*(?:以内|以下|之内|封顶)\s*$`)
 
-var simpleRecommendation = regexp.MustCompile(`^(?:(?:请|帮我|给我)\s*)?(?:推荐|找(?:一下)?)\s*(.+)$`)
+var simpleRecommendation = regexp.MustCompile(`^(?:(?:请|帮我|给我)\s*)?(?:推荐|找(?:一下)?)\s*(?:(?:一|几|两|[0-9]+)[款台个件双套]\s*)?(.+)$`)
 
 func simpleBudgetRecommendationTarget(text string) string {
 	text = strings.TrimSpace(strings.TrimRight(text, "。！!"))
@@ -49,53 +49,35 @@ func simpleBudgetRecommendationTarget(text string) string {
 	return strings.TrimSpace(target)
 }
 
-// Limit the new behavior to a single explicit category. Extra clauses can
-// supply the already-supported standalone price or exclusion requirements.
-func recommendationUserScope(message domain.UserMessage, runID string) string {
+// The first clause can identify a single explicit category. Leave the other
+// clauses to the model's tool arguments and the independent price checks.
+func recommendationUserScope(message domain.UserMessage) string {
 	text := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(message.Content), "。！!"))
 	if containsAny(text, []string{"?", "？"}) || requirementFollowup(text) || multipleProductBudgets(text) {
 		return ""
 	}
 	clauses := monetaryClause.Split(text, -1)
-	opening := strings.TrimSpace(clauses[0])
-	scope := simpleBudgetRecommendationTarget(opening)
-	priced := scope != ""
-	if scope == "" {
-		if m := simpleRecommendation.FindStringSubmatch(opening); len(m) != 0 {
-			scope = strings.TrimSpace(m[1])
-		}
-		scope = firstNonEmpty(selectionObject(opening), scope)
-	}
-	if scope == "" {
-		return ""
-	}
 	for _, clause := range clauses[1:] {
-		part := message
-		part.Content = strings.TrimSpace(clause)
-		if part.Content == "" {
-			continue
-		}
-		if !priced && currentProductGenericPriceClauses(part.Content) && productBudgetFromText(part.Content, "") != nil {
-			priced = true
-			continue
-		}
-		edits := standaloneProductPreferenceEdit(part, runID)
-		if len(edits) == 0 || edits[0].Action != "exclude" && edits[0].Action != "soft_preference" {
+		if simpleRecommendation.MatchString(strings.TrimSpace(clause)) {
 			return ""
 		}
 	}
-	if priced && productBudgetFromText(text, message.MessageID) == nil {
-		return ""
+	opening := strings.TrimSpace(clauses[0])
+	if scope := simpleBudgetRecommendationTarget(opening); scope != "" {
+		return scope
 	}
-	return scope
+	if match := simpleRecommendation.FindStringSubmatch(opening); len(match) > 0 {
+		return strings.TrimSpace(match[1])
+	}
+	return ""
 }
 
-func (s *productSearchState) selectQuery(task preferenceContinuation, execCtx toolExecutionContext) (string, recommendationQueryDecision, *toolArgumentError) {
+func (s *productSearchState) selectQuery(execCtx toolExecutionContext) (string, recommendationQueryDecision, *toolArgumentError) {
 	current, submitted := s.sources.Current, s.args.Query
 	if !execCtx.ManagedRecommendation {
 		return firstNonEmpty(simpleBudgetRecommendationTarget(current.Content), submitted), recommendationQueryDecision{}, nil
 	}
-	scope := firstNonEmpty(task.object, recommendationUserScope(current, s.run.RunID))
+	scope := recommendationUserScope(current)
 	if scope == "" {
 		return submitted, recommendationQueryDecision{}, nil
 	}

@@ -189,53 +189,8 @@ func (r *Runtime) Stream(ctx context.Context, run domain.AgentRun, message domai
 			"attachment_count": len(message.Attachments),
 		})
 	}
-	memory := r.loadConversationMemory(ctx, run)
-	sourceCtx := withProductUserSources(ctx, run, message, memory.Records)
-	var continuation preferenceContinuation
-	budgetEdit, budgetObject := budgetEditObject(message.Content)
-	preferenceEditAmbiguous := false
-	if len(message.Attachments) == 0 {
-		if budgetEdit && len(memory.Records) > 0 {
-			if sources, err := r.productUserSources(sourceCtx, run); err == nil {
-				categories := r.productCategoryTree(ctx)
-				tasks := recentPreferenceTasks(sources.History, categories)
-				if at, _ := focusBudgetTask(tasks, sources.History, budgetObject, categories); at >= 0 {
-					continuation = tasks[at]
-				}
-			}
-		} else if edits := standaloneProductPreferenceEdit(message, run.RunID); len(edits) > 0 {
-			if sources, err := r.productUserSources(sourceCtx, run); err == nil {
-				var choices []string
-				continuation, choices = productPreferenceContinuation(sources, r.productCategoryTree(ctx))
-				preferenceEditAmbiguous = len(choices) > 0
-				r.trace(ctx, run, "product.preference", "user_edit", "", "ok", 0, "", map[string]any{
-					"events": edits, "task_anchor_message_id": continuation.anchor.MessageID, "recall_query": continuation.object, "ambiguous": len(choices) > 0,
-				})
-				if continuation.object == "" && len(choices) == 0 {
-					answerText = productPreferenceEditReply(edits)
-					g.GenerationStatus, g.ProtocolComplete, g.TerminationReason = "success", true, "product_preference_updated"
-					return r.emitPreferenceAnswer(ctx, run, answerText, emit)
-				}
-			}
-		}
-	}
-	if continuation.object != "" {
-		memory.Records = continuation.history
-	}
-	memory = r.selectConversationMemory(ctx, run, normalizedQuery, memory)
-	if (budgetEdit || preferenceEditAmbiguous) && len(message.Attachments) == 0 && len(memory.Records) > 0 && continuation.object == "" {
-		// An unfocused shopping edit needs the original options in context.
-		memory.HasRelevantMemory = true
-		for _, record := range memory.Records {
-			memory.UsedRecordIDs = appendUnique(memory.UsedRecordIDs, memoryRecordID(record))
-		}
-	}
+	memory := r.buildConversationMemory(ctx, run, normalizedQuery)
 	ctx = withProductUserSources(ctx, run, message, memory.Records)
-	if continuation.object != "" {
-		ctx = context.WithValue(ctx, preferenceContinuationKey{}, continuation)
-		memory.HasRelevantMemory = true
-		memory.UsedRecordIDs = appendUnique(memory.UsedRecordIDs, continuation.anchor.RunID)
-	}
 	effectiveQuery := r.formatQueryWithMemory(normalizedQuery, memory)
 	if memory.HasRelevantMemory {
 		r.trace(ctx, run, "memory", "applied", "", "ok", 0, "", map[string]any{
@@ -247,10 +202,6 @@ func (r *Runtime) Stream(ctx context.Context, run domain.AgentRun, message domai
 	}
 	// planner 先做一级 route，再在 guide 路由内做 P1-P6 细分。
 	plan := r.plan(ctx, run, effectiveQuery)
-	if continuation.object != "" && (plan.Route != "guide" || isToolIntent(plan.Intent) || !r.toolAllowedForPlan(ctx, plan, toolSearchProducts)) {
-		plan = runPlan{Route: "guide", Intent: "category_shop_complex", Level: "P4", SecondaryLevel: "P4C"}
-		plan.AnswerModel = r.answerModelForPlan(ctx, plan)
-	}
 	r.logger.Info("agent plan selected", "run_id", run.RunID, "route", plan.Route, "intent", plan.ReferenceIntent(), "answer_model", plan.AnswerModel)
 	r.trace(ctx, run, "planner", "selected", plan.AnswerModel, "ok", 0, "", map[string]any{
 		"route":           plan.Route,
@@ -266,12 +217,7 @@ func (r *Runtime) Stream(ctx context.Context, run domain.AgentRun, message domai
 		r.emitNeedSummaryStep(needSummaryCtx, run, effectiveQuery, plan, emit)
 	}()
 
-	var result reactRunResult
-	var handled bool
-	var err error
-	if continuation.object == "" {
-		result, handled, err = r.runNonGuideAction(ctx, run, plan, effectiveQuery, emit)
-	}
+	result, handled, err := r.runNonGuideAction(ctx, run, plan, effectiveQuery, emit)
 	if err != nil {
 		return err
 	}

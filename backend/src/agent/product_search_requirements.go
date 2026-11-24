@@ -23,17 +23,7 @@ func (r *Runtime) resolveProductSearchDemand(ctx context.Context, s *productSear
 	case currentProductPriceMiss(sources.Current.Content, requirementsQuery, s.eligible, s.currentPrice):
 		resolved = productRequirementResolution{Status: "current_price_no_match_history_not_evaluated", Budget: s.currentPrice, PriceStatus: "strict"}
 	default:
-		requirementSources := sources
-		if recipient, separate, replaceTask, _ := purchaseTaskOpening(sources.Current.Content); recipient != "" || separate || replaceTask {
-			requirementSources = productPreferenceTaskSources(sources, s.categories)
-		}
-		resolved = r.resolveProductRequirements(ctx, run, requirementSources, requirementsQuery, args.RerankModelEnabled, s.work)
-		if current, confirmed := preferExplicitCurrentRequirements(requirementSources, s.categories, requirementsQuery, s.exclusions, resolved); confirmed {
-			resolved = current
-			r.trace(ctx, run, "product.requirements", "current_selection_applied", "", "ok", 0, "", map[string]any{
-				"reason": "explicit_current_object_and_exclusion", "task_anchor_message_id": resolved.Anchor, "price_status": resolved.PriceStatus,
-			})
-		}
+		resolved = r.resolveProductRequirements(ctx, run, sources, requirementsQuery, args.RerankModelEnabled, s.work)
 	}
 
 	structured := normalizeProductSearchArguments(args.Constraints, s.negative)
@@ -41,18 +31,18 @@ func (r *Runtime) resolveProductSearchDemand(ctx context.Context, s *productSear
 	if sources.Current.MessageID != "" {
 		structured.Constraints, removedConstraints = resolved.groundConstraints(sources.Current.Content, structured.Constraints)
 	}
-	requirements := newProductRerankInput(run, sources, args.Query, structured).withResolvedRequirements(resolved, removedConstraints, structured).withPurchaseExceptions(s.candidates, s.overrides)
+	requirements := newProductRerankInput(run, sources, args.Query, structured).withResolvedRequirements(resolved, removedConstraints, structured)
 	if s.needsLongBudgetRetry(resolved, requirements) {
 		long := r.resolveLongProductRequirements(ctx, run, sources, requirementsQuery, args.RerankModelEnabled, s.work)
 		if long.Status != "resolved" && resolved.Budget != nil {
 			long.Budget, long.PriceStatus, long.TargetCents = resolved.Budget, resolved.PriceStatus, resolved.TargetCents
 		}
 		resolved = long
-		if state := preferenceState(ctx, run); state != nil {
+		if state := requirementCache(ctx, run); state != nil {
 			state.rememberRequirements(sources, requirementsQuery, resolved)
 		}
 		structured.Constraints, removedConstraints = resolved.groundConstraints(sources.Current.Content, structured.Constraints)
-		requirements = newProductRerankInput(run, sources, args.Query, structured).withResolvedRequirements(resolved, removedConstraints, structured).withPurchaseExceptions(s.candidates, s.overrides)
+		requirements = newProductRerankInput(run, sources, args.Query, structured).withResolvedRequirements(resolved, removedConstraints, structured)
 	}
 	return productSearchDemand{resolved: resolved, structured: structured, input: requirements}
 }

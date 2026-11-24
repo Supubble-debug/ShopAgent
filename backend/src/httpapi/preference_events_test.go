@@ -184,22 +184,6 @@ func TestPreferenceAnswerPersistenceAndReplayMySQL(t *testing.T) {
 				case "event-need":
 					complete("正在核对选购条件。")
 					return
-				case "event-preference":
-					var input struct {
-						ID   string `json:"source_message_id"`
-						Text string `json:"user_text"`
-					}
-					json.Unmarshal([]byte(in.Messages[1].Content), &input)
-					claim := map[string]any{"action": "exclude", "source_message_id": input.ID, "quote": input.Text}
-					if !strings.Contains(in.Messages[0].Content, "独立判断") {
-						claim["object"] = "air"
-						claim["scope"] = "current_selection"
-						claim["condition"] = ""
-						claim = map[string]any{"claim": claim}
-					}
-					b, _ := json.Marshal(claim)
-					complete(string(b))
-					return
 				case "event-answer":
 				default:
 					w.WriteHeader(400)
@@ -219,7 +203,7 @@ func TestPreferenceAnswerPersistenceAndReplayMySQL(t *testing.T) {
 					case ordinary:
 						negative = ""
 					case mode == "brand_exclusion":
-						negative = `,"negative":{"terms":["AirBrand"]}`
+						negative = `,"negative":{"brands":["AirBrand"]}`
 					case mode == "price_no_match":
 						search, negative = "鼠标", ""
 					case mode == "bundle_budget":
@@ -269,7 +253,7 @@ func TestPreferenceAnswerPersistenceAndReplayMySQL(t *testing.T) {
 			}))
 			defer func() { unblock(); model.Close() }()
 			configs := []domain.AppConfig{{ConfigKey: "memory.summary_enabled", ConfigValue: "false"}, {ConfigKey: "agent.followups_enabled", ConfigValue: "false"}}
-			for role, name := range map[string]string{"memory_retrieval": "memory", "planner_route": "route", "planner_guide_intent": "intent", "need_summary": "need", "product_filter": "preference", "react_guide": "answer"} {
+			for role, name := range map[string]string{"memory_retrieval": "memory", "planner_route": "route", "planner_guide_intent": "intent", "need_summary": "need", "react_guide": "answer"} {
 				configs = append(configs, domain.AppConfig{ConfigKey: "ai.model." + role, ConfigValue: "event-" + name})
 			}
 			center := configcenter.NewMemoryCenter(configs)

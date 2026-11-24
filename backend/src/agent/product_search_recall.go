@@ -2,13 +2,17 @@ package agent
 
 import (
 	"context"
+
 	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
 )
 
 func (r *Runtime) recallProductSearchCandidates(ctx context.Context, s *productSearchState, execCtx toolExecutionContext) *toolObservation {
 	s.categories = r.productCategoryTree(ctx)
-	s.sources, s.exclusions, s.negative = r.productNegative(ctx, s.run, s.categories)
-	query, selection, selectionErr := s.selectQuery(continuationFromContext(ctx), execCtx)
+	if sources, err := r.productUserSources(ctx, s.run); err == nil {
+		s.sources = sources
+	}
+	s.negative = normalizeProductSearchArgument(s.args.Negative)
+	query, selection, selectionErr := s.selectQuery(execCtx)
 	s.selection = selection
 	if selectionErr != nil {
 		failure := argumentFailure(toolSearchProducts, selectionErr)
@@ -37,6 +41,7 @@ func (r *Runtime) recallProductSearchCandidates(ctx context.Context, s *productS
 		s.categoryScope = productCategoryScopeForQuery(s.categories, query)
 	}
 	s.currentPrice = productBudgetFromText(s.sources.Current.Content, s.sources.Current.MessageID)
+	s.negativeFilter = r.productNegativeFilter(ctx, s.negative, s.categories)
 	s.candidates = products
 	s.candidateIDs = productCardIDs(products)
 	return nil

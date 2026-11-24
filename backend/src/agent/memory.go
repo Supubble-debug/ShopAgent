@@ -299,9 +299,6 @@ func (r *Runtime) formatQueryWithMemory(query string, memory conversationMemory)
 		// Full original user text retains tail constraints. Do not relabel an
 		// assistant statement or the selector's summary as a user requirement.
 		userSource := map[string]any{"speaker": "user", "content": record.UserQuery}
-		if record.PreferenceEditPending {
-			userSource["preference_scope"] = "pending_confirmation"
-		}
 		raw, _ := json.Marshal(userSource)
 		b.WriteString(string(raw) + "\n")
 		raw, _ = json.Marshal(map[string]any{"speaker": "assistant", "evidence_status": "unverified_historical_claim_not_user_preference_or_current_inventory", "content": stripExcludedProductsNotice(record.FinalAnswer)})

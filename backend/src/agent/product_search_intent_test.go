@@ -50,7 +50,7 @@ func TestUnifiedProductSearchPriceAndRerank(t *testing.T) {
 	}
 }
 
-func TestUnifiedProductPurchaseIntentReplay(t *testing.T) {
+func TestUnifiedProductToolNegativeAndStockIndependence(t *testing.T) {
 	r, s, run, requests := rerankInputFixture(t)
 	s.products = []domain.ProductCard{
 		{ProductID: "mac", Name: "Apple MacBook Pro 14", Brand: "Apple 苹果", Price: "8999"},
@@ -81,13 +81,6 @@ func TestUnifiedProductPurchaseIntentReplay(t *testing.T) {
 		return modelTransport.RoundTrip(req)
 	})
 	edit := func(id, text string) domain.ConversationRecord {
-		current := run
-		current.MessageID = id
-		ctx := withProductUserSources(t.Context(), current, domain.UserMessage{MessageID: id, Content: text}, nil)
-		sources, _ := r.productUserSources(ctx, current)
-		if len(standaloneProductPreferenceEdit(sources.Current, current.RunID)) == 0 {
-			t.Fatal(text)
-		}
 		return domain.ConversationRecord{MessageID: id, RunID: "run-" + id, UserQuery: text}
 	}
 	noApple := edit("first", "不要苹果")
@@ -99,13 +92,13 @@ func TestUnifiedProductPurchaseIntentReplay(t *testing.T) {
 		history                 []domain.ConversationRecord
 		wantMac, wantOtherApple bool
 	}{
-		{"brand restored", "推荐一款 MacBook", `{"query":"MacBook","negative":{"brands":["Apple"]},"llm_filter_enabled":false}`, []domain.ConversationRecord{noApple, allowApple}, true, true},
-		{"model only", "推荐一款 MacBook", `{"query":"MacBook","llm_filter_enabled":false}`, []domain.ConversationRecord{noApple}, true, false},
-		{"inquiry", "macbook有没有", `{"query":"macbook","llm_filter_enabled":false}`, []domain.ConversationRecord{noApple}, false, false},
-		{"same message", "我不要苹果，但有没有 MacBook", `{"query":"macbook","llm_filter_enabled":false}`, nil, false, false},
-		{"still excluded after asking stock", "推荐几台笔记本", `{"query":"笔记本","limit":1,"llm_filter_enabled":false}`, []domain.ConversationRecord{noApple, {MessageID: "stock", UserQuery: "macbook有没有"}}, false, false},
-		{"excluded again", "推荐几台笔记本", `{"query":"笔记本","limit":1,"llm_filter_enabled":false}`, []domain.ConversationRecord{noApple, allowApple, selected, noAgain}, false, false},
-		{"unique inquiry object subsequently approved", "把这款也纳入比较", `{"query":"MacBook","llm_filter_enabled":false}`, []domain.ConversationRecord{noApple, {RunID: "stock-run", MessageID: "stock", UserQuery: "macbook有没有", ToolEvidence: []domain.ConversationToolEvidence{{Speaker: "tool", Tool: toolCheckProductStock, Status: "ok", RunID: "stock-run", InquiryDisplayIDs: []string{"mac"}}}}}, true, false},
+		{"brand restored", "推荐一款 MacBook", `{"query":"MacBook","llm_filter_enabled":false}`, []domain.ConversationRecord{noApple, allowApple}, true, true},
+		{"model only", "推荐一款 MacBook", `{"query":"MacBook","llm_filter_enabled":false}`, []domain.ConversationRecord{noApple}, true, true},
+		{"inquiry", "macbook有没有", `{"query":"macbook","negative":{"brands":["苹果"]},"llm_filter_enabled":false}`, []domain.ConversationRecord{noApple}, false, false},
+		{"same message", "我不要苹果，但有没有 MacBook", `{"query":"macbook","negative":{"brands":["苹果"]},"llm_filter_enabled":false}`, nil, false, false},
+		{"still excluded after asking stock", "推荐几台笔记本", `{"query":"笔记本","limit":1,"negative":{"brands":["苹果"]},"llm_filter_enabled":false}`, []domain.ConversationRecord{noApple, {MessageID: "stock", UserQuery: "macbook有没有"}}, false, false},
+		{"excluded again", "推荐几台笔记本", `{"query":"笔记本","limit":1,"negative":{"brands":["苹果"]},"llm_filter_enabled":false}`, []domain.ConversationRecord{noApple, allowApple, selected, noAgain}, false, false},
+		{"unique inquiry object subsequently approved", "把这款也纳入比较", `{"query":"MacBook","llm_filter_enabled":false}`, []domain.ConversationRecord{noApple, {RunID: "stock-run", MessageID: "stock", UserQuery: "macbook有没有", ToolEvidence: []domain.ConversationToolEvidence{{Speaker: "tool", Tool: toolCheckProductStock, Status: "ok", RunID: "stock-run", InquiryDisplayIDs: []string{"mac"}}}}}, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			*requests = nil
@@ -137,7 +130,7 @@ func TestUnifiedProductPurchaseIntentReplay(t *testing.T) {
 			if strings.Contains(tc.name, "excluded") && !containsString(obs.ProductIDs, "other") {
 				t.Fatal("first eligible candidate was lost", observationForModel(obs))
 			}
-			t.Logf("recall=%q, returned=%v, excluded=%v, override=%v", s.searchQuery, obs.ProductIDs, obs.DroppedProductIDs, obs.Result["purchase_preference_overrides"])
+			t.Logf("recall=%q, returned=%v, excluded=%v", s.searchQuery, obs.ProductIDs, obs.DroppedProductIDs)
 		})
 	}
 	if s.calls[toolAddCartItem] != 0 {

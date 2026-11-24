@@ -41,9 +41,15 @@ func TestProductBudgetContinuationStream(t *testing.T) {
 		if body.Stream {
 			last := body.Messages[len(body.Messages)-1].Content
 			if !strings.HasPrefix(last, observationPrefix) {
-				t.Error("the confirmed task should supply the initial recall", last)
+				if !strings.Contains(last, "要500元以内运动鞋，通勤穿，不要Nike") {
+					t.Error("main model did not receive raw shopping history", last)
+				}
+				return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"运动鞋","negative":{"brands":["Nike"]}}}`), nil
 			}
 			return readModelResponse("<final>这款适合通勤。<item>within</item><item>expensive</item><item>excluded</item></final>"), nil
+		}
+		if body.Messages[0].Content == productRequirementsPrompt {
+			return productProjectionResponse(`{"status":"resolved","task_anchor_message_id":"shoe","facts":[{"source_message_id":"shoe","field":"category","quote":"运动鞋"},{"source_message_id":"shoe","field":"scenario","quote":"通勤穿"},{"source_message_id":"m-current","field":"budget","quote":"改成1000元"}]}`), nil
 		}
 		return productProjectionResponse(`{"route":"guide","intent":"category_shop_complex","level":"P4","secondary_level":"P4C","has_relevant_memory":false}`), nil
 	})
@@ -62,7 +68,7 @@ func TestProductBudgetContinuationStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	if spy.searchQuery != "运动鞋" || !strings.Contains(final.Text, "这款适合通勤。") ||
-		!strings.Contains(final.Text, "此前提出的“不要Nike”") || strings.Contains(final.Text, "1000.01") ||
+		!strings.Contains(final.Text, "品牌“Nike”") || strings.Contains(final.Text, "1000.01") ||
 		!slices.Equal(shownIDs, []string{"within"}) {
 		t.Fatal(spy.searchQuery, final.Text, shownIDs)
 	}
@@ -137,78 +143,67 @@ func TestProductBudgetMultiturnRecommendation(t *testing.T) {
 }
 
 func TestProductBudgetTargetAndTaskFocus(t *testing.T) {
-	categories := (&categoryReadToolSpy{}).ProductCategoryTreeForRelevance(t.Context())
 	shoe := domain.ConversationRecord{MessageID: "shoe", UserQuery: "要500元以内运动鞋，通勤穿，不要Nike"}
 	ear := domain.ConversationRecord{MessageID: "ear", UserQuery: "推荐300元左右的耳机"}
 	parallel := domain.ConversationRecord{MessageID: "parallel", UserQuery: "鞋预算500元以内，耳机预算300元左右"}
 	for _, tc := range []struct {
-		name, change, object string
-		history              []domain.ConversationRecord
-		wantMax, wantTarget  int64
+		name, change, anchor, prior string
+		history                     []domain.ConversationRecord
+		wantMax, wantTarget         int64
 	}{
-		{"last_task", "改成1000元", "耳机", []domain.ConversationRecord{shoe, ear}, 0, 100000},
-		{"explicit_task", "鞋的预算改成1000元", "运动鞋", []domain.ConversationRecord{shoe, ear}, 100000, 0},
-		{"parallel_no_focus", "改成1000元", "", []domain.ConversationRecord{parallel}, 0, 0},
-		{"parallel_explicit", "鞋的预算改成1000元", "鞋", []domain.ConversationRecord{parallel}, 100000, 0},
-		{"bare_then_edit", "改成1000元", "运动鞋", []domain.ConversationRecord{shoe, {MessageID: "bare", UserQuery: "800元"}}, 100000, 0},
-		{"explicit_new_comparison", "改成1000元左右", "运动鞋", []domain.ConversationRecord{shoe}, 0, 100000},
-		{"standalone_target", "1000元", "", nil, 0, 100000},
-		{"standalone_boundary", "1000元以内", "", nil, 100000, 0},
+		{"last_task", "改成1000元", "ear", "300元左右", []domain.ConversationRecord{shoe, ear}, 0, 100000},
+		{"explicit_task", "鞋的预算改成1000元", "shoe", "500元以内", []domain.ConversationRecord{shoe, ear}, 100000, 0},
+		{"parallel_no_focus", "改成1000元", "", "", []domain.ConversationRecord{parallel}, 0, 0},
+		{"parallel_explicit", "鞋的预算改成1000元", "parallel", "鞋预算500元以内", []domain.ConversationRecord{parallel}, 100000, 0},
+		{"bare_then_edit", "改成1000元", "shoe", "500元以内", []domain.ConversationRecord{shoe, {MessageID: "bare", UserQuery: "800元"}}, 100000, 0},
+		{"explicit_new_comparison", "改成1000元左右", "shoe", "500元以内", []domain.ConversationRecord{shoe}, 0, 100000},
+		{"standalone_target", "1000元", "", "", nil, 0, 100000},
+		{"standalone_boundary", "1000元以内", "", "", nil, 100000, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			current := domain.UserMessage{MessageID: "edit", Content: tc.change}
-			edit, object := budgetEditObject(tc.change)
-			if !edit {
-				t.Fatal("price edit was not recognized")
-			}
-			tasks := recentPreferenceTasks(tc.history, categories)
-			at, choices := focusBudgetTask(tasks, tc.history, object, categories)
-			if tc.name == "parallel_no_focus" {
-				if at >= 0 || !slices.Equal(choices, []string{"鞋", "耳机"}) {
-					t.Fatal("parallel tasks acquired an unsupported focus", at, choices)
-				}
-				return
-			}
-			resolved := productRequirementResolution{}
-			if tc.object == "" {
-				parseProductPrice(current.Content, current.MessageID).apply(&resolved)
-			} else {
-				if at < 0 || tasks[at].object != tc.object {
-					t.Fatal("wrong task", at, choices)
-				}
-				task := tasks[at]
-				resolved = productRequirementResolution{Status: "resolved", Anchor: task.anchor.MessageID, Facts: []productRequirementFact{{MessageID: current.MessageID, Field: "budget", Quote: tc.change}}}
-				if err := validateProductRequirementsForTask(&resolved, domain.ProductUserSources{Current: current, History: task.history}, task); err != nil {
+			sources := domain.ProductUserSources{Current: current, History: tc.history}
+			resolved := productRequirementResolution{Status: "ambiguous"}
+			switch {
+			case tc.anchor != "":
+				resolved = productRequirementResolution{Status: "resolved", Anchor: tc.anchor, Facts: []productRequirementFact{
+					{MessageID: tc.anchor, Field: "budget", Quote: tc.prior},
+					{MessageID: current.MessageID, Field: "budget", Quote: tc.change},
+				}}
+				if err := validateProductRequirements(&resolved, sources); err != nil {
 					t.Fatal(err, resolved)
 				}
-				history := append(slices.Clone(tc.history), domain.ConversationRecord{MessageID: current.MessageID, UserQuery: tc.change})
-				for _, other := range recentPreferenceTasks(history, categories) {
-					if other.object == task.object {
-						continue
-					}
-					for _, h := range other.history {
-						if h.MessageID == current.MessageID {
-							t.Fatal("price change leaked into the other task", other.object)
-						}
-					}
-					unchanged := productRequirementResolution{Anchor: other.anchor.MessageID}
-					mergeProductPrice(&unchanged, domain.ProductUserSources{History: other.history}, nil, other)
-					if other.object == "耳机" && (unchanged.TargetCents == nil || *unchanged.TargetCents != 30000 || unchanged.Budget != nil) ||
-						other.object == "运动鞋" && (unchanged.Budget == nil || *unchanged.Budget.MaxCents != 50000) {
-						t.Fatal("other task lost its original budget", other.object, unchanged)
-					}
+			case len(tc.history) == 0:
+				currentProductPriceForQuery(sources, "").apply(&resolved)
+			default:
+				if err := validateProductRequirements(&resolved, sources); err != nil {
+					t.Fatal(err, resolved)
+				}
+				if price := currentProductPriceForQuery(sources, "鞋"); price.bounds != nil || price.status != "unverified" {
+					t.Fatal("ambiguous current edit acquired an unsupported price", price)
 				}
 			}
-			if tc.wantMax > 0 {
+			switch {
+			case tc.wantMax > 0:
 				if resolved.Budget == nil || resolved.Budget.MaxCents == nil || *resolved.Budget.MaxCents != tc.wantMax || resolved.TargetCents != nil {
 					t.Fatal("wrong price boundary", resolved)
 				}
-			} else if resolved.Budget != nil || resolved.TargetCents == nil || *resolved.TargetCents != tc.wantTarget {
-				t.Fatal("wrong target price", resolved)
+			case tc.wantTarget > 0:
+				if resolved.Budget != nil || resolved.TargetCents == nil || *resolved.TargetCents != tc.wantTarget {
+					t.Fatal("wrong target price", resolved)
+				}
+			default:
+				if resolved.Budget != nil || resolved.TargetCents != nil {
+					t.Fatal("ambiguous price acquired a constraint", resolved)
+				}
 			}
 			products := []domain.ProductCard{{ProductID: "exact", Price: "1000.00"}, {ProductID: "over", Price: "1020.00"}}
 			got, _ := filterProductsByPrice(products, resolved.Budget)
-			if len(got) != 1 && tc.wantMax > 0 || len(got) != 2 && tc.wantMax == 0 {
+			want := []string{"exact", "over"}
+			if tc.wantMax > 0 {
+				want = []string{"exact"}
+			}
+			if !slices.Equal(productCardIDs(got), want) {
 				t.Fatal("wrong eligible prices", got)
 			}
 		})

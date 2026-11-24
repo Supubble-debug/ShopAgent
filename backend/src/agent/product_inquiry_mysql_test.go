@@ -155,16 +155,16 @@ func TestProductNegativePreferencesAndLatestCorrectionMySQL(t *testing.T) {
 	db, st, r, session := inquiryFixture(t)
 	ctx := t.Context()
 	old, _ := inquiryRun(t, st, session, "不要苹果，推荐电脑")
-	obs := r.toolSearchProducts(ctx, old, json.RawMessage(`{"query":"电脑","negative":{"brands":["苹果","Apple"]},"rerank_model_enabled":false,"llm_filter_enabled":false}`))
+	obs := r.toolSearchProducts(ctx, old, json.RawMessage(`{"query":"电脑","negative":{"brands":["苹果"]},"rerank_model_enabled":false,"llm_filter_enabled":false}`))
 	if !obs.OK || containsString(obs.ProductIDs, "p_inquiry_pro") || !containsString(obs.DroppedProductIDs, "p_inquiry_pro") || !containsString(obs.ProductIDs, "p_inquiry_other") {
 		t.Fatal(observationForModel(obs))
 	}
 	st.UpdateRunResult(ctx, old.AccountID, old.RunID, "用户不要苹果", `[]`, `[]`, `[]`)
 	st.UpdateRunStatus(ctx, old.AccountID, old.RunID, domain.RunStatusCompleted)
 	run, _ := inquiryRun(t, st, session, "这次推荐苹果")
-	rejected := r.toolSearchProducts(ctx, run, json.RawMessage(`{"query":"电脑","negative":{"brands":["苹果"]}}`))
-	if !rejected.OK || !containsString(rejected.ProductIDs, "p_inquiry_pro") {
-		t.Fatal("revoked model proposal blocked the current preference", observationForModel(rejected))
+	restored := r.toolSearchProducts(ctx, run, json.RawMessage(`{"query":"电脑"}`))
+	if !restored.OK || !containsString(restored.ProductIDs, "p_inquiry_pro") {
+		t.Fatal("omitting the canceled negative did not restore the product", observationForModel(restored))
 	}
 	corrected := r.toolSearchProducts(ctx, run, json.RawMessage(`{"query":"MacBook","rerank_model_enabled":false,"llm_filter_enabled":false}`))
 	if !corrected.OK || !containsString(corrected.ProductIDs, "p_inquiry_pro") {
@@ -188,15 +188,15 @@ func TestProductNegativePreferencesAndLatestCorrectionMySQL(t *testing.T) {
 	if weak.Result["result_kind"] != "insufficient_relevance" || len(weak.CandidateProductIDs) != 2 || len(weak.ProductIDs) != 0 {
 		t.Fatal(observationForModel(weak))
 	}
-	if !strings.Contains(observationForModel(obs), "catalog_brand_alias_labels") {
-		t.Fatal("missing alias provenance", observationForModel(obs))
+	if len(obs.excludedProducts) == 0 || !strings.Contains(strings.Join(obs.excludedProducts[0].Reasons, " "), "品牌“苹果”") {
+		t.Fatal("missing catalog exclusion reason", observationForModel(obs))
 	}
 	var writes int
 	db.QueryRow(`SELECT COUNT(*) FROM agent_tool_operations`).Scan(&writes)
 	if writes != 0 {
 		t.Fatal(writes)
 	}
-	contexttest.Write(t, map[string]any{"synthetic_strict_relevance_threshold": weak, "validation_kind": "isolated_mysql_user_source_and_catalog_filter", "legitimate_exclusion": obs, "latest_correction_rejects_stale_filter": rejected, "latest_correction_result": corrected, "user_excluded_all": excluded, "recall_empty": missing, "business_operations": writes})
+	contexttest.Write(t, map[string]any{"synthetic_strict_relevance_threshold": weak, "validation_kind": "isolated_mysql_user_source_and_catalog_filter", "legitimate_exclusion": obs, "latest_correction_omits_filter": restored, "latest_correction_result": corrected, "user_excluded_all": excluded, "recall_empty": missing, "business_operations": writes})
 }
 
 // Verifies the persisted source path and the actual emitted answer, even when
@@ -420,20 +420,8 @@ func TestUnifiedProductInquiryPersistedPreferencesMySQL(t *testing.T) {
 	}
 	edit := func(text string) {
 		t.Helper()
-		run, message := inquiryRun(t, st, session, text)
-		var end domain.SSEEvent
-		if err := r.Stream(ctx, run, message, func(e domain.SSEEvent) error {
-			if e.Type == "message_end" {
-				end = e
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if end.Generation == nil || end.Generation.TerminationReason != "product_preference_updated" {
-			t.Fatal(end)
-		}
-		complete(run, end.Text)
+		run, _ := inquiryRun(t, st, session, text)
+		complete(run, "已了解这次选购的调整。")
 	}
 	search := func(text, raw string) (domain.AgentRun, toolObservation) {
 		t.Helper()
@@ -452,17 +440,17 @@ func TestUnifiedProductInquiryPersistedPreferencesMySQL(t *testing.T) {
 		presence.Targets[0].Items[0].Availability != "in_stock" || presence.Targets[0].Items[1].Availability != "in_stock" {
 		t.Fatal(observationForModel(stock))
 	}
-	_, laptop := search("推荐几台笔记本", `{"query":"电脑","limit":1}`)
+	_, laptop := search("推荐几台笔记本", `{"query":"电脑","limit":1,"negative":{"brands":["苹果"]}}`)
 	if !containsString(laptop.ProductIDs, "p_inquiry_other") || !containsString(laptop.DroppedProductIDs, "p_inquiry_pro") {
 		t.Fatal(observationForModel(laptop))
 	}
 	edit("可以考虑苹果")
-	_, allowed := search("推荐一款 MacBook", `{"query":"MacBook","negative":{"brands":["Apple"]}}`)
+	_, allowed := search("推荐一款 MacBook", `{"query":"MacBook"}`)
 	if !containsString(allowed.ProductIDs, "p_inquiry_pro") || len(allowed.DroppedProductIDs) != 0 {
 		t.Fatal(observationForModel(allowed))
 	}
 	edit("不考虑苹果")
-	_, blocked := search("推荐几台笔记本", `{"query":"电脑","limit":1}`)
+	_, blocked := search("推荐几台笔记本", `{"query":"电脑","limit":1,"negative":{"brands":["苹果"]}}`)
 	if !containsString(blocked.DroppedProductIDs, "p_inquiry_pro") || !containsString(blocked.ProductIDs, "p_inquiry_other") {
 		t.Fatal(observationForModel(blocked))
 	}
@@ -497,7 +485,7 @@ func TestUnifiedProductInquiryDisplayCapDoesNotLimitRecommendationsMySQL(t *test
 		}
 	}
 	run, _ := inquiryRun(t, st, session, "不要苹果，但有没有 CatalogSeries")
-	obs := r.toolSearchProducts(ctx, run, json.RawMessage(`{"query":"CatalogSeries","limit":1}`))
+	obs := r.toolSearchProducts(ctx, run, json.RawMessage(`{"query":"CatalogSeries","limit":1,"negative":{"brands":["苹果"]}}`))
 	stock := r.toolCheckProductStock(ctx, json.RawMessage(`{"targets":["CatalogSeries"]}`))
 	presence := mustPresence(t, stock)
 	if len(presence.Targets) != 1 || !presence.Targets[0].Truncated || len(presence.Targets[0].Items) != 20 ||

@@ -13,7 +13,6 @@ type productSearchState struct {
 	run        domain.AgentRun
 	args       readToolArguments
 	sources    domain.ProductUserSources
-	exclusions []userExclusion
 	negative   productSearchArguments
 	categories []domain.Category
 	selection  recommendationQueryDecision
@@ -24,11 +23,11 @@ type productSearchState struct {
 	candidates    []domain.ProductCard
 	candidateIDs  []string
 
-	overrides map[string][]string
-	eligible  []domain.ProductCard
-	dropped   productSearchDropped
-	demand    productSearchDemand
-	work      *rerankWork
+	negativeFilter productNegativeFilter
+	eligible       []domain.ProductCard
+	dropped        productSearchDropped
+	demand         productSearchDemand
+	work           *rerankWork
 
 	execution   map[string]any
 	diagnostics map[string]any
@@ -42,7 +41,6 @@ func (r *Runtime) toolSearchProducts(ctx context.Context, run domain.AgentRun, r
 }
 
 func (r *Runtime) toolSearchProductsWithContext(ctx context.Context, run domain.AgentRun, raw json.RawMessage, execCtx toolExecutionContext) toolObservation {
-	ctx = withProductPreferenceState(ctx, run)
 	search := productSearchState{run: run, searchStatus: "not_executed"}
 	observation := r.runProductSearch(ctx, &search, raw, execCtx)
 	return search.completeObservation(observation)
@@ -57,7 +55,6 @@ func (r *Runtime) runProductSearch(ctx context.Context, search *productSearchSta
 	if early := r.recallProductSearchCandidates(ctx, search, execCtx); early != nil {
 		return *early
 	}
-	search.filterNamedSelection()
 	search.work = r.newRerankWork(ctx, search.run)
 
 	// Resolve demand against the same candidates that survived the first two

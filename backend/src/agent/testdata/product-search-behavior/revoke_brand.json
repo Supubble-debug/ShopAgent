@@ -111,8 +111,8 @@
           "constraint_execution": {
             "all_requirements_verified": false,
             "exclusion_rules": 0,
-            "exclusion_status": "source_validated_execution_reported_separately",
-            "exclusion_verification_scope": "intent_and_catalog_identity_or_literal_text_not_physical_properties",
+            "exclusion_status": "tool_arguments_matched_against_catalog",
+            "exclusion_verification_scope": "catalog_identity_or_literal_text_not_physical_properties",
             "positive_hard_filter_capabilities": [
               "price"
             ],
@@ -130,7 +130,6 @@
           },
           "constraint_status": "validated",
           "constraints": {},
-          "effective_excluded_product_ids": [],
           "evidence_scope": "bounded_recommendation_recall",
           "excluded_count": 0,
           "excluded_product_ids": null,
@@ -177,12 +176,9 @@
               "stock_status": "in_stock"
             }
           ],
-          "named_selection_dropped_product_ids": [],
           "negative": {},
           "negative_applied": false,
-          "negative_sources": [],
           "platform_absence_proven": false,
-          "purchase_preference_overrides": {},
           "purpose": "recommendation",
           "recall_count": 4,
           "relevance_allowed_count": 2,
@@ -222,8 +218,8 @@
             "constraint_execution": {
               "all_requirements_verified": false,
               "exclusion_rules": 0,
-              "exclusion_status": "source_validated_execution_reported_separately",
-              "exclusion_verification_scope": "intent_and_catalog_identity_or_literal_text_not_physical_properties",
+              "exclusion_status": "tool_arguments_matched_against_catalog",
+              "exclusion_verification_scope": "catalog_identity_or_literal_text_not_physical_properties",
               "positive_hard_filter_capabilities": [
                 "price"
               ],

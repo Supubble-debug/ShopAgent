@@ -85,10 +85,10 @@ func (b *preferenceBarrierReader) Read(p []byte) (int, error) {
 }
 
 func TestProductPreferenceRuntimeAllAnswerChannels(t *testing.T) {
-	for _, mode := range []string{"verified_with_cards", "historical_soft", "premature_final", "json_final", "partial", "generation_error", "canceled", "delivery_error", "delivery_partial", "ordinary_stream"} {
+	for _, mode := range []string{"verified_with_cards", "historical_exclusion", "premature_final", "json_final", "partial", "generation_error", "canceled", "delivery_error", "delivery_partial", "ordinary_stream"} {
 		t.Run(mode, func(t *testing.T) {
 			query := "air就算了"
-			if mode == "ordinary_stream" || mode == "historical_soft" {
+			if mode == "ordinary_stream" || mode == "historical_exclusion" {
 				query = "推荐苹果笔记本"
 			}
 			r, spy, run, sourceCtx := preferenceFixture(t, query)
@@ -97,14 +97,14 @@ func TestProductPreferenceRuntimeAllAnswerChannels(t *testing.T) {
 			scope := sourceCtx.Value(productUserKey{}).(productUserScope)
 			s := &preferenceChannelStore{preferenceStreamStore: &preferenceStreamStore{preferenceTestStore: spy, history: scope.Sources.History}}
 			r.replaceStoreForTest(s)
-			if mode == "historical_soft" {
+			if mode == "historical_exclusion" {
 				s.history = append(s.history,
-					domain.ConversationRecord{RunID: "reject", MessageID: "reject", UserQuery: "尽量别选苹果"},
+					domain.ConversationRecord{RunID: "reject", MessageID: "reject", UserQuery: "不要苹果"},
 					domain.ConversationRecord{RunID: "details", MessageID: "details", UserQuery: "希望适合办公"},
 					domain.ConversationRecord{RunID: "size", MessageID: "size", UserQuery: "希望轻便"},
 				)
 			}
-			for role, model := range map[string]string{modelRoleMemoryRetrieval: "memory", modelRolePlannerRoute: "route", modelRolePlannerGuideIntent: "intent", modelRoleNeedSummary: "need", modelRoleProductFilter: "preference", modelRoleReactGuide: "answer"} {
+			for role, model := range map[string]string{modelRoleMemoryRetrieval: "memory", modelRolePlannerRoute: "route", modelRolePlannerGuideIntent: "intent", modelRoleNeedSummary: "need", modelRoleReactGuide: "answer"} {
 				r.configs.Upsert(t.Context(), domain.AppConfigInput{ConfigKey: "ai.model." + role, ConfigValue: model})
 			}
 			r.configs.Upsert(t.Context(), domain.AppConfigInput{ConfigKey: "agent.followups_enabled", ConfigValue: "false"})
@@ -130,16 +130,20 @@ func TestProductPreferenceRuntimeAllAnswerChannels(t *testing.T) {
 					return memoryHTTPResponse(`{"intent":"category_shop_brand","level":"P4A"}`), nil
 				case "need":
 					return memoryHTTPResponse("正在核对选购条件。"), nil
-				case "preference":
-					return memoryHTTPResponse(`{"claim":{"action":"exclude","object":"air","scope":"current_selection","source_message_id":"m-current","quote":"air就算了","condition":""}}`), nil
 				case "answer":
 					answerCalls++
 					if mode != "ordinary_stream" && mode != "premature_final" && mode != "json_final" && answerCalls == 1 {
+						if mode == "historical_exclusion" {
+							if !strings.Contains(in.Messages[1].Content, "不要苹果") {
+								t.Error("original user preference missing from ReAct input")
+							}
+							return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"苹果笔记本电脑","negative":{"brands":["苹果"]},"llm_filter_enabled":false,"rerank_model_enabled":false}}`), nil
+						}
 						return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"苹果笔记本电脑","negative":{"terms":["Air"]},"llm_filter_enabled":false,"rerank_model_enabled":false}}`), nil
 					}
 					first := "<final>" + unsafePreferenceAnswer
 					suffix := preferenceWireDelta("。</final>") + "data: [DONE]\n\n"
-					if mode == "historical_soft" {
+					if mode == "historical_exclusion" {
 						first = "<final>本次没搜到符合偏好的笔记本，可以看看其他品牌<item>p_air</item>"
 					}
 					if mode == "verified_with_cards" {
@@ -255,13 +259,13 @@ func TestProductPreferenceRuntimeAllAnswerChannels(t *testing.T) {
 				if !reflect.DeepEqual(kinds, []string{"product_card:p_pro14", "navigation_action", "product_card:p_pro16"}) {
 					t.Fatal("non-text event order/count changed", kinds)
 				}
-				if !strings.Contains(text, unsafePreferenceAnswer) || !strings.Contains(text, "Apple MacBook Air 13，标价 ¥8499（本次提出的“air就算了”）") {
+				if !strings.Contains(text, unsafePreferenceAnswer) || !strings.Contains(text, "Apple MacBook Air 13，标价 ¥8499（商品词“Air”）") {
 					t.Fatal(text)
 				}
 			}
-			if mode == "historical_soft" {
+			if mode == "historical_exclusion" {
 				const modelText = "本次没搜到符合偏好的笔记本，可以看看其他品牌。"
-				if !strings.HasPrefix(text, modelText+"\n\n") || strings.Count(text, "Apple MacBook Air 13，标价 ¥8499（此前提出的“尽量别选苹果”）") != 1 {
+				if !strings.HasPrefix(text, modelText+"\n\n") || strings.Count(text, "Apple MacBook Air 13，标价 ¥8499（品牌“苹果”）") != 1 {
 					t.Fatal(text)
 				}
 				for _, e := range events {
@@ -270,7 +274,7 @@ func TestProductPreferenceRuntimeAllAnswerChannels(t *testing.T) {
 					}
 				}
 			}
-			if !failed && mode != "ordinary_stream" && mode != "historical_soft" {
+			if !failed && mode != "ordinary_stream" && mode != "historical_exclusion" {
 				rawFound := false
 				for _, tr := range s.traces {
 					if strings.HasPrefix(tr.Stage, "react.") && strings.Contains(tr.MetadataJSON, unsafePreferenceAnswer) {

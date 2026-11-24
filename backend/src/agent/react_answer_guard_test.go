@@ -138,7 +138,7 @@ func TestReactAnswerGuardPreservesProseAndAppendsExclusionNoticeWithCardWhitelis
 	r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 		steps++
 		if steps == 1 {
-			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"手机","rerank_model_enabled":false,"llm_filter_enabled":false}}`), nil
+			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"手机","negative":{"brands":["苹果"]},"rerank_model_enabled":false,"llm_filter_enabled":false}}`), nil
 		}
 		return readModelResponse(`<final>推荐这两款6000元以内的高性价比手机：华为拍照稳<item>p_huawei</item><item>p_apple_1</item><item>p_apple_over</item><item>p_airpods</item>，小米续航强<item>p_xiaomi</item><item>p_over</item>。</final>`), nil
 	})
@@ -166,7 +166,7 @@ func TestReactAnswerGuardPreservesProseAndAppendsExclusionNoticeWithCardWhitelis
 	if !strings.Contains(result.LastText, "华为拍照稳") || !strings.Contains(result.LastText, "小米续航强") {
 		t.Fatalf("model recommendation prose was lost: %q", result.LastText)
 	}
-	if !strings.Contains(result.LastText, "本次提出的“不要苹果”") {
+	if !strings.Contains(result.LastText, "品牌“苹果”") {
 		t.Fatalf("missing backend exclusion notice: %q", result.LastText)
 	}
 	if textDelta.String() != result.LastText || contentDelta.String() != result.LastText {
@@ -198,7 +198,7 @@ func TestReactAnswerGuardPreservesProseAndAppendsExclusionNoticeWithCardWhitelis
 		}
 	}
 	spy.recall["手机"] = excluded
-	observation := r.toolSearchProducts(ctx, run, json.RawMessage(`{"query":"手机","rerank_model_enabled":false,"llm_filter_enabled":false}`))
+	observation := r.toolSearchProducts(ctx, run, json.RawMessage(`{"query":"手机","negative":{"brands":["苹果"]},"rerank_model_enabled":false,"llm_filter_enabled":false}`))
 	if observation.Result["result_kind"] != "user_excluded_all" || observation.Result["excluded_count"] != len(excluded) ||
 		!slices.Equal(observation.DroppedProductIDs, productCardIDs(excluded)) || len(observation.excludedProducts) != 6 {
 		t.Fatal(observationForModel(observation), observation.excludedProducts)
@@ -218,11 +218,11 @@ func TestReactDoesNotAppendDuplicateExclusionNotice(t *testing.T) {
 		},
 	})
 	steps := 0
-	const modelText = "可以看看这款华为手机。\n\n以下商品因您的选购条件未列入主推：\n- 苹果手机，标价 ¥4999.00（此前提出的“不要苹果”）"
+	const modelText = "可以看看这款华为手机。\n\n以下商品因您的选购条件未列入主推：\n- 苹果手机，标价 ¥4999.00（品牌“苹果”）"
 	r.llm.http.Transport = writeToolRoundTripper(func(*http.Request) (*http.Response, error) {
 		steps++
 		if steps == 1 {
-			return readModelResponse(answerSearchCall("手机")), nil
+			return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"手机","negative":{"brands":["苹果"]},"rerank_model_enabled":false,"llm_filter_enabled":false}}`), nil
 		}
 		return readModelResponse("<final>" + modelText + "</final>"), nil
 	})
@@ -428,15 +428,15 @@ func TestReactFinalReservedProtocolTolerance(t *testing.T) {
 		r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
 			steps++
 			if steps <= len(searchQueries) {
-				payload, _ := json.Marshal(map[string]any{
-					"type": "tool_call",
-					"tool": toolSearchProducts,
-					"arguments": map[string]any{
-						"query":                searchQueries[steps-1],
-						"rerank_model_enabled": false,
-						"llm_filter_enabled":   false,
-					},
-				})
+				args := map[string]any{
+					"query":                searchQueries[steps-1],
+					"rerank_model_enabled": false,
+					"llm_filter_enabled":   false,
+				}
+				if len(brands) > 0 {
+					args["negative"] = map[string][]string{"brands": {"苹果"}}
+				}
+				payload, _ := json.Marshal(map[string]any{"type": "tool_call", "tool": toolSearchProducts, "arguments": args})
 				return readModelResponse(string(payload)), nil
 			}
 			// Verify we are indeed in react.final_reserved.
@@ -535,7 +535,7 @@ func TestReactFinalReservedProtocolTolerance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(res.LastText, "避开苹果后推荐华为手机") || !strings.Contains(res.LastText, "本次提出的“不要苹果”") {
+		if !strings.Contains(res.LastText, "避开苹果后推荐华为手机") || !strings.Contains(res.LastText, "品牌“苹果”") {
 			t.Fatalf("preference guard notice missing: %q", res.LastText)
 		}
 		if text != res.LastText || content != res.LastText || !slices.Equal(cards, []string{"p_huawei"}) {

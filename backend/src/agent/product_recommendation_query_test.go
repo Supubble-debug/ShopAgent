@@ -190,7 +190,11 @@ func TestProductRecommendationQueries(t *testing.T) {
 					}
 				}
 				if steps <= len(tc.submitted) {
-					return readModelResponse(fmt.Sprintf(`{"type":"tool_call","tool":"search_products","arguments":{"query":%q,"rerank_model_enabled":false,"llm_filter_enabled":false}}`, tc.submitted[steps-1])), nil
+					negative := ""
+					if tc.withHistory {
+						negative = `,"negative":{"brands":["Nike"]}`
+					}
+					return readModelResponse(fmt.Sprintf(`{"type":"tool_call","tool":"search_products","arguments":{"query":%q,"rerank_model_enabled":false,"llm_filter_enabled":false%s}}`, tc.submitted[steps-1], negative)), nil
 				}
 				last := body.Messages[len(body.Messages)-1].Content
 				if tc.checkPartial {

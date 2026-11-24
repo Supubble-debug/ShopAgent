@@ -1,37 +1,154 @@
 package agent
 
 import (
+	"context"
 	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
 )
 
 // These lists preserve the reason and order of removal at each filter boundary.
 type productSearchDropped struct {
-	named    []string
 	negative []string
 	excluded []excludedProduct
 	category []string
 	price    []string
 }
 
-func (s *productSearchState) filterNamedSelection() {
-	overrides, namedMatches := productSelectionOverrides(s.sources, s.candidates, s.exclusions, s.categories)
-	s.overrides = overrides
-	s.dropped.named = []string{}
-	if len(overrides) != 0 {
-		ids := productCardIDs(namedMatches)
-		for _, product := range s.candidates {
-			if !containsString(ids, product.ProductID) {
-				s.dropped.named = append(s.dropped.named, product.ProductID)
+type excludedProduct struct {
+	ID, Name, Price string
+	Reasons         []string
+}
+
+type productNegativeFilter struct {
+	negative   productSearchArguments
+	brands     map[string]string
+	categories map[string]string
+}
+
+func (r *Runtime) productNegativeFilter(ctx context.Context, negative productSearchArguments, categories []domain.Category) productNegativeFilter {
+	var labels []string
+	if reader := r.storeDependencies().brandLabels; reader != nil && len(negative.Brands) > 0 {
+		labels, _ = reader.ProductBrandLabels(ctx, negative.Brands)
+	}
+	return newProductNegativeFilter(negative, labels, categories)
+}
+
+func newProductNegativeFilter(negative productSearchArguments, labels []string, categories []domain.Category) productNegativeFilter {
+	filter := productNegativeFilter{negative: negative, brands: map[string]string{}, categories: map[string]string{}}
+	for _, brand := range negative.Brands {
+		key := canonPreference(brand)
+		filter.brands[key] = brand
+		for _, label := range labels {
+			parts := brandComponents(label)
+			if canonPreference(label) == key || containsString(parts, key) {
+				filter.brands[canonPreference(label)] = brand
+				for _, part := range parts {
+					filter.brands[part] = brand
+				}
 			}
 		}
-		s.candidates = namedMatches
+	}
+	for _, category := range negative.Categories {
+		filter.categories[canonPreference(category)] = category
+		addExcludedCategories(filter.categories, categories, category, false)
+	}
+	return filter
+}
+
+func addExcludedCategories(ids map[string]string, categories []domain.Category, target string, excluded bool) {
+	for _, category := range categories {
+		matches := excluded || canonPreference(category.CategoryID) == canonPreference(target) || canonicalProductCategory(category.Name) == canonicalProductCategory(target)
+		if matches {
+			ids[canonPreference(category.CategoryID)] = target
+		}
+		addExcludedCategories(ids, category.Children, target, matches)
 	}
 }
 
+func canonPreference(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.Trim(s, " \"'“”‘’")), " "))
+}
+
+func brandComponents(label string) []string {
+	return strings.FieldsFunc(canonPreference(label), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsNumber(r) })
+}
+
+// Catalog tokens match literally. Latin words such as Air need boundaries.
+func containsCatalogTerm(text, term string) bool {
+	text, term = strings.ToLower(text), strings.ToLower(strings.TrimSpace(term))
+	if term == "" {
+		return false
+	}
+	word := func(r rune) bool { return r < utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_') }
+	first, _ := utf8.DecodeRuneInString(term)
+	last, _ := utf8.DecodeLastRuneInString(term)
+	for offset := 0; offset <= len(text)-len(term); {
+		index := strings.Index(text[offset:], term)
+		if index < 0 {
+			return false
+		}
+		index += offset
+		before, _ := utf8.DecodeLastRuneInString(text[:index])
+		after, _ := utf8.DecodeRuneInString(text[index+len(term):])
+		if (!word(first) || !word(before)) && (!word(last) || !word(after)) {
+			return true
+		}
+		offset = index + len(term)
+	}
+	return false
+}
+
+func (f productNegativeFilter) reasons(p domain.ProductCard) []string {
+	var reasons []string
+	for _, brand := range append([]string{canonPreference(p.Brand)}, brandComponents(p.Brand)...) {
+		if excluded := f.brands[brand]; excluded != "" {
+			reasons = appendUnique(reasons, "品牌“"+redactTraceText(excluded)+"”")
+		}
+	}
+	for _, term := range f.negative.Terms {
+		if containsCatalogTerm(p.Name, term) || strings.EqualFold(p.ProductID, term) {
+			reasons = appendUnique(reasons, "商品词“"+redactTraceText(term)+"”")
+		}
+	}
+	if excluded := f.categories[canonPreference(p.CategoryID)]; excluded != "" {
+		reasons = appendUnique(reasons, "类目“"+redactTraceText(excluded)+"”")
+	}
+	if len(f.negative.Features) > 0 {
+		features := strings.Join([]string{p.Name, strings.Join(p.Tags, " "), strings.Join(p.SellingPoints, " ")}, " ")
+		for _, feature := range f.negative.Features {
+			if containsCatalogTerm(features, feature) {
+				reasons = appendUnique(reasons, "特征“"+redactTraceText(feature)+"”")
+			}
+		}
+	}
+	return reasons
+}
+
+func (f productNegativeFilter) apply(products []domain.ProductCard) ([]domain.ProductCard, []string, []excludedProduct) {
+	if emptyProductSearchArguments(f.negative) {
+		return products, nil, nil
+	}
+	kept := make([]domain.ProductCard, 0, len(products))
+	var dropped []string
+	var excluded []excludedProduct
+	for _, p := range products {
+		reasons := f.reasons(p)
+		if len(reasons) == 0 {
+			kept = append(kept, p)
+			continue
+		}
+		dropped = append(dropped, p.ProductID)
+		excluded = append(excluded, excludedProduct{ID: p.ProductID, Name: p.Name, Price: p.Price, Reasons: reasons})
+	}
+	return kept, dropped, excluded
+}
+
 func (s *productSearchState) filterPurchaseAndCategory() {
-	s.eligible, s.dropped.negative, s.dropped.excluded = filterProductPurchasePreferences(s.candidates, s.exclusions, s.overrides, s.sources.Current.MessageID)
+	s.eligible, s.dropped.negative, s.dropped.excluded = s.negativeFilter.apply(s.candidates)
 	s.eligible, s.dropped.category = s.categoryScope.filter(s.eligible)
 }
 

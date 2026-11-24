@@ -190,32 +190,3 @@ func TestBudgetRetryCatalogScopeIsBounded(t *testing.T) {
 		}
 	}
 }
-
-func TestBudgetRetryUnrestrictedBrandKeepsExclusionChecks(t *testing.T) {
-	for _, clause := range []string{"品牌不限", "不限品牌"} {
-		r, _, run, ctx := preferenceFixture(t, "推荐笔记本，预算500元以内，"+clause)
-		sources, err := r.productUserSources(ctx, run)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
-			t.Fatal("unrestricted brand must not trigger unrelated exclusion extraction")
-			return nil, nil
-		})
-		sources.History[0].UserQuery = "不要Nike"
-		sources.History[0].MessageID = "m-rec"
-		got := r.productSemanticExclusions(ctx, run, sources, nil)
-		if len(got) != 1 || got[0].Value != "Nike" {
-			t.Fatal(got)
-		}
-	}
-	// An unrestricted-brand clause alone does not need a preference check.
-	r, _, run, ctx := preferenceFixture(t, "推荐笔记本，预算500元以内，品牌不限")
-	sources, _ := r.productUserSources(ctx, run)
-	calls := 0
-	preferenceModel(t, r, "question", "笔记本", func(c *preferenceClaim) { c.Quote = "预算 500 元以内" }, &calls)
-	got := r.productSemanticExclusions(ctx, run, sources, nil)
-	if len(got) != 0 || calls != 0 {
-		t.Fatal(got, calls)
-	}
-}

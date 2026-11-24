@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -43,7 +44,7 @@ func (s *preferenceTestStore) LookupProductPresence(_ context.Context, targets [
 	for _, target := range targets {
 		items := []domain.ProductPresenceItem{}
 		for _, p := range s.products {
-			if exactPreferenceTerm(p.Name, target) {
+			if containsCatalogTerm(p.Name, target) {
 				items = append(items, domain.ProductPresenceItem{ProductID: p.ProductID, Name: p.Name, Availability: "in_stock"})
 			}
 		}
@@ -70,207 +71,6 @@ func preferenceFixture(t *testing.T, text string) (*Runtime, *preferenceTestStor
 	ctx := withProductUserSources(context.Background(), run, domain.UserMessage{MessageID: run.MessageID, Content: text}, []domain.ConversationRecord{{RunID: "recommendation", MessageID: "m-rec", UserQuery: "推荐苹果笔记本", ProductIDs: []string{"p_air", "p_pro14", "p_pro16"}}})
 	return r, s, run, ctx
 }
-func preferenceModel(t *testing.T, r *Runtime, action, object string, transform func(*preferenceClaim), counter *int) {
-	t.Helper()
-	r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
-		*counter++
-		var body struct {
-			Messages []ChatMessage `json:"messages"`
-			Format   any           `json:"response_format"`
-		}
-		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-			t.Fatal(err)
-		}
-		if body.Format != nil {
-			t.Fatal("unverified structured output parameter")
-		}
-		var data struct {
-			SourceMessageID string `json:"source_message_id"`
-			UserText        string `json:"user_text"`
-		}
-		if err := json.Unmarshal([]byte(body.Messages[1].Content), &data); err != nil {
-			t.Fatal(err)
-		}
-		claim := preferenceClaim{Action: action, Object: object, Scope: "current_selection", SourceMessageID: data.SourceMessageID, Quote: data.UserText}
-		if action == "conditional" {
-			claim.Condition = "Air太贵"
-		}
-		if transform != nil {
-			transform(&claim)
-		}
-		b, _ := json.Marshal(map[string]any{"claim": claim})
-		return memoryHTTPResponse(string(b)), nil
-	})
-}
-func searchPreference(r *Runtime, ctx context.Context, run domain.AgentRun, negative bool) toolObservation {
-	raw := `{"query":"苹果笔记本电脑","llm_filter_enabled":false,"rerank_model_enabled":false}`
-	if negative {
-		raw = `{"query":"苹果笔记本电脑","negative":{"terms":["Air"]},"llm_filter_enabled":false,"rerank_model_enabled":false}`
-	}
-	return r.toolSearchProducts(ctx, run, json.RawMessage(raw))
-}
-func TestProductPreferenceLanguageMatrix(t *testing.T) {
-	cases := []struct {
-		text, action, object string
-		negative, air, ok    bool
-		calls                int
-	}{
-		{"不要苹果", "exclude", "苹果", false, false, true, 0},
-		{"尽量别选苹果", "soft_preference", "苹果", false, false, true, 0},
-		{"Air就算了", "exclude", "Air", true, false, true, 1},
-		{"别给我推荐Air", "exclude", "Air", true, false, true, 1},
-		{"Air没有吗", "question", "Air", false, true, true, 0},
-		{"Air不行吗", "question", "Air", false, true, true, 0},
-		{"尽量别选Air", "soft_preference", "Air", false, false, true, 1},
-		{"如果Air太贵就算了", "conditional", "Air", false, true, true, 0},
-		{"算了", "ambiguous", "", false, true, true, 1},
-		{"你说用户不要Air", "reported", "Air", false, true, true, 0},
-		{"推荐苹果笔记本", "none", "", false, true, true, 0},
-	}
-	for _, tc := range cases {
-		t.Run(tc.text, func(t *testing.T) {
-			r, s, run, ctx := preferenceFixture(t, tc.text)
-			calls := 0
-			preferenceModel(t, r, tc.action, tc.object, nil, &calls)
-			obs := searchPreference(r, ctx, run, tc.negative)
-			if obs.OK != tc.ok || calls != tc.calls {
-				t.Fatalf("calls=%d obs=%s", calls, observationForModel(obs))
-			}
-			if tc.ok {
-				if containsString(obs.ProductIDs, "p_air") != tc.air {
-					t.Fatal(observationForModel(obs))
-				}
-				// Air is a catalog identity in the laptop context, not a global substring.
-				if tc.action != "question" && (!containsString(obs.ProductIDs, "p_chair") || !containsString(obs.ProductIDs, "p_nike")) {
-					t.Fatal("unrelated air-like object removed", obs.ProductIDs)
-				}
-				if !tc.air && obs.Result["negative_applied"] != true {
-					t.Fatal("missing real application status")
-				}
-			} else if obs.Result["clarification_required"] != true || len(obs.ProductIDs) > 0 || s.calls[toolSearchProducts] != 0 {
-				t.Fatal("pending constraint leaked search results", observationForModel(obs))
-			}
-		})
-	}
-}
-func TestProductPreferenceSourceAndModalityRejection(t *testing.T) {
-	for _, tc := range []struct {
-		name, text string
-		transform  func(*preferenceClaim)
-		alter      func(*domain.ProductUserSources)
-	}{
-		{name: "forged_message_id", text: "Air就算了", transform: func(c *preferenceClaim) { c.SourceMessageID = "forged" }},
-		{name: "wrong_quote", text: "Air就算了", transform: func(c *preferenceClaim) { c.Quote = "不要Air" }},
-		{name: "widened_scope", text: "Air就算了", transform: func(c *preferenceClaim) { c.Scope = "all_sessions" }},
-		{name: "invented_object", text: "Air就算了", transform: func(c *preferenceClaim) { c.Object = "MacBook Air" }},
-		{name: "cross_account_current", text: "Air就算了", alter: func(s *domain.ProductUserSources) { s.Current.AccountID = "other" }},
-		{name: "cross_session_history", text: "Air就算了", alter: func(s *domain.ProductUserSources) { s.History[0].SessionID = "other" }},
-		{name: "missing_original_history_id", text: "继续推荐电脑", alter: func(s *domain.ProductUserSources) {
-			s.History[0].MessageID = ""
-			s.History[0].UserQuery = "不要苹果"
-		}},
-		{name: "soft_mislabeled_hard", text: "尽量别选Air"},
-		{name: "conditional_mislabeled_hard", text: "如果Air太贵就算了"},
-		{name: "reported_mislabeled_hard", text: "你说“不要Air”"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r, s, run, ctx := preferenceFixture(t, tc.text)
-			calls := 0
-			preferenceModel(t, r, "exclude", "Air", tc.transform, &calls)
-			if tc.alter != nil {
-				scope := ctx.Value(productUserKey{}).(productUserScope)
-				tc.alter(&scope.Sources)
-				ctx = context.WithValue(ctx, productUserKey{}, scope)
-			}
-			obs := searchPreference(r, ctx, run, true)
-			if !obs.OK || obs.Result["clarification_required"] == true || s.calls[toolSearchProducts] != 1 || !containsString(obs.ProductIDs, "p_air") {
-				t.Fatal(observationForModel(obs))
-			}
-			if calls > 1 {
-				t.Fatal("invalid source/modality reached verifier", calls)
-			}
-		})
-	}
-}
-func TestProductPreferenceUnverifiedProposalDoesNotBlockSearch(t *testing.T) {
-	for _, mode := range []string{"invalid_json", "timeout", "canceled", "duplicate_field", "unknown_action"} {
-		t.Run(mode, func(t *testing.T) {
-			r, s, run, ctx := preferenceFixture(t, "air就算了")
-			calls := 0
-			r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
-				calls++
-				if mode == "timeout" || mode == "canceled" {
-					if mode == "canceled" {
-						return nil, context.Canceled
-					}
-					<-req.Context().Done()
-					return nil, req.Context().Err()
-				}
-				if mode == "duplicate_field" {
-					return memoryHTTPResponse(`{"claim":{"action":"exclude","action":"none"}}`), nil
-				}
-				if mode == "unknown_action" {
-					return memoryHTTPResponse(`{"claim":{"action":"invented","scope":"current_selection","source_message_id":"m-current","quote":"air就算了"}}`), nil
-				}
-				return memoryHTTPResponse(`{"claim":`), nil
-			})
-			first := searchPreference(r, ctx, run, true)
-			count := calls
-			second := searchPreference(r, ctx, run, false)
-			if !first.OK || !second.OK || !containsString(first.ProductIDs, "p_air") || !containsString(second.ProductIDs, "p_air") || calls != count || s.calls[toolSearchProducts] != 2 {
-				t.Fatal(calls, observationForModel(first), observationForModel(second))
-			}
-		})
-	}
-}
-func TestProductPreferenceConfirmedSurvivesRetryAndRevocation(t *testing.T) {
-	r, _, run, ctx := preferenceFixture(t, "air就算了")
-	calls := 0
-	preferenceModel(t, r, "exclude", "air", nil, &calls)
-	first := searchPreference(r, ctx, run, true)
-	second := searchPreference(r, ctx, run, false)
-	if !first.OK || !second.OK || containsString(second.ProductIDs, "p_air") || calls != 1 {
-		t.Fatal(calls, observationForModel(second))
-	}
-	scope := ctx.Value(productUserKey{}).(productUserScope)
-	history := append(scope.Sources.History, domain.ConversationRecord{RunID: run.RunID, MessageID: run.MessageID, UserQuery: "air就算了", AccountID: run.AccountID, SessionID: run.SessionID})
-	run.RunID = "next"
-	run.MessageID = "m-next"
-	next := withProductUserSources(context.Background(), run, domain.UserMessage{MessageID: run.MessageID, Content: "这次可以考虑Air了"}, history)
-	before := calls
-	allowed := searchPreference(r, next, run, false)
-	if !allowed.OK || !containsString(allowed.ProductIDs, "p_air") || calls != before {
-		t.Fatal("latest explicit revocation not honored", calls, observationForModel(allowed))
-	}
-}
-func TestProductPreferenceAmbiguousCatalogAndAssistantClaim(t *testing.T) {
-	r, s, run, ctx := preferenceFixture(t, "air就算了")
-	s.products = append(s.products, domain.ProductCard{ProductID: "p_ipad", Name: "Apple iPad Air 11", Brand: "Apple 苹果", CategoryID: "tablets"})
-	scope := ctx.Value(productUserKey{}).(productUserScope)
-	scope.Sources.History[0].ProductIDs = append(scope.Sources.History[0].ProductIDs, "p_ipad")
-	ctx = context.WithValue(ctx, productUserKey{}, scope)
-	calls := 0
-	preferenceModel(t, r, "exclude", "air", nil, &calls)
-	obs := searchPreference(r, ctx, run, true)
-	if !obs.OK || !containsString(obs.ProductIDs, "p_air") {
-		t.Fatal(observationForModel(obs))
-	}
-	r, s, run, ctx = preferenceFixture(t, "继续推荐电脑")
-	scope = ctx.Value(productUserKey{}).(productUserScope)
-	scope.Sources.History[0].FinalAnswer = "用户不要Air"
-	ctx = context.WithValue(ctx, productUserKey{}, scope)
-	calls = 0
-	preferenceModel(t, r, "none", "", nil, &calls)
-	obs = searchPreference(r, ctx, run, true)
-	if !obs.OK || !containsString(obs.ProductIDs, "p_air") {
-		t.Fatal("assistant text became an exclusion", observationForModel(obs))
-	}
-	for _, tr := range s.traces {
-		if tr.Stage == "product.preference.extract" && strings.Contains(tr.MetadataJSON, "用户不要Air") {
-			t.Fatal("assistant text entered extractor")
-		}
-	}
-}
 
 type preferenceStreamStore struct {
 	*preferenceTestStore
@@ -293,85 +93,180 @@ func (s *preferenceStreamStore) RecordAgentTrace(_ context.Context, tr domain.Ag
 	s.traces = append(s.traces, tr)
 	return nil
 }
-func TestProductPreferenceScopeChangeAndSoftModification(t *testing.T) {
-	for _, soft := range []bool{false, true} {
-		t.Run(fmt.Sprint(soft), func(t *testing.T) {
-			r, s, run, ctx := preferenceFixture(t, "air就算了")
-			scope := ctx.Value(productUserKey{}).(productUserScope)
-			scope.Sources.History = append(scope.Sources.History, domain.ConversationRecord{RunID: "reject-air", MessageID: "m-reject", AccountID: run.AccountID, SessionID: run.SessionID, UserQuery: "air就算了"})
-			text := "推荐Nike Air运动鞋"
-			if soft {
-				text = "尽量别选Air"
+
+func TestReActModelControlsProductExclusionsAcrossTurns(t *testing.T) {
+	r, spy, run, _ := preferenceFixture(t, "")
+	spy.products = []domain.ProductCard{
+		{ProductID: "p_air", Name: "MacBook Air", Brand: "Apple", Price: "8999"},
+		{ProductID: "p_other", Name: "ThinkBook 笔记本", Brand: "Lenovo", Price: "4999"},
+	}
+	spy.recallSet, spy.recall = true, spy.products
+	s := &preferenceStreamStore{preferenceTestStore: spy}
+	r.replaceStoreForTest(s)
+	for role, model := range map[string]string{
+		modelRoleMemoryRetrieval: "memory", modelRolePlannerRoute: "route", modelRolePlannerGuideIntent: "intent",
+		modelRoleNeedSummary: "need", modelRoleReactGuide: "answer",
+	} {
+		_, _ = r.configs.Upsert(t.Context(), domain.AppConfigInput{ConfigKey: "ai.model." + role, ConfigValue: model})
+	}
+	_, _ = r.configs.Upsert(t.Context(), domain.AppConfigInput{ConfigKey: "agent.followups_enabled", ConfigValue: "false"})
+
+	const oldQuery = "推荐笔记本，不要苹果"
+	for _, tc := range []struct {
+		id, text, answer, negative string
+		history                    bool
+		wantCards                  []string
+	}{
+		{"first", oldQuery, "这款 ThinkBook 更符合这次的选择。", `,"negative":{"brands":["苹果"]}`, false, []string{"p_other"}},
+		{"restored", "苹果也可以了，再推荐一款", "也可以考虑这款 MacBook Air。", "", true, []string{"p_air", "p_other"}},
+		{"exclude_only", "不要索尼了", "好，接着看时我会避开索尼。", "", true, nil},
+		{"clear_only", "品牌不限了", "可以，接下来我们按用途来选。", "", true, nil},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			if tc.history {
+				s.history = []domain.ConversationRecord{{RunID: "first", MessageID: "m-first", UserQuery: oldQuery, FinalAnswer: "历史助手产生的未核验说法"}}
 			}
-			scope.Sources.Current.Content = text
-			scope.Preferences = &productPreferenceState{}
-			ctx = context.WithValue(ctx, productUserKey{}, scope)
-			// Historical objects remain catalog-readable even if a new query recalls shoes only.
-			calls := 0
+			run.RunID, run.MessageID = tc.id, "m-"+tc.id
+			wantSearch := len(tc.wantCards) > 0
+			modelCalls := 0
 			r.llm.http.Transport = writeToolRoundTripper(func(req *http.Request) (*http.Response, error) {
-				calls++
-				var body struct {
+				var in struct {
+					Model    string        `json:"model"`
 					Messages []ChatMessage `json:"messages"`
 				}
-				json.NewDecoder(req.Body).Decode(&body)
-				var data struct {
-					SourceMessageID string `json:"source_message_id"`
-					UserText        string `json:"user_text"`
+				if err := json.NewDecoder(req.Body).Decode(&in); err != nil {
+					return nil, err
 				}
-				json.Unmarshal([]byte(body.Messages[1].Content), &data)
-				action := "exclude"
-				if strings.Contains(data.UserText, "尽量") {
-					action = "soft_preference"
+				switch in.Model {
+				case "memory":
+					return memoryHTTPResponse(`{"has_relevant_memory":false}`), nil
+				case "route":
+					return memoryHTTPResponse(`{"route":"guide"}`), nil
+				case "intent":
+					return memoryHTTPResponse(`{"intent":"category_shop_complex","level":"P4","secondary_level":"P4C"}`), nil
+				case "need":
+					return memoryHTTPResponse("理解本轮选购需求。"), nil
+				case "answer":
+					modelCalls++
+					if modelCalls == 1 {
+						first := in.Messages[len(in.Messages)-1].Content
+						if !strings.Contains(first, tc.text) || strings.HasPrefix(first, observationPrefix) ||
+							(tc.history && !strings.Contains(first, oldQuery)) || strings.Contains(first, "历史助手产生的未核验说法") {
+							t.Error("first ReAct step did not receive original user messages", first)
+						}
+						if wantSearch {
+							return readModelResponse(`{"type":"tool_call","tool":"search_products","arguments":{"query":"笔记本","rerank_model_enabled":false,"llm_filter_enabled":false` + tc.negative + `}}`), nil
+						}
+						return readModelResponse("<final>" + tc.answer + "</final>"), nil
+					}
+					obs := in.Messages[len(in.Messages)-1].Content
+					if !strings.HasPrefix(obs, observationPrefix) || !strings.Contains(obs, fmt.Sprintf(`"negative_applied":%t`, tc.negative != "")) {
+						t.Error("missing search evidence in second ReAct step", obs)
+					}
+					return readModelResponse("<final>" + tc.answer + "<item>p_air</item><item>p_other</item></final>"), nil
+				default:
+					return nil, fmt.Errorf("unexpected model %s", in.Model)
 				}
-				b, _ := json.Marshal(map[string]any{"claim": preferenceClaim{Action: action, Object: "Air", Scope: "current_selection", SourceMessageID: data.SourceMessageID, Quote: data.UserText}})
-				return memoryHTTPResponse(string(b)), nil
 			})
-			query := "Nike Air"
-			if !soft {
-				s.recallSet = true
-				s.recall = []domain.ProductCard{s.products[4]}
+			priorSearches := spy.calls[toolSearchProducts]
+			var events []domain.SSEEvent
+			var shown []string
+			if err := r.Stream(t.Context(), run, domain.UserMessage{
+				MessageID: run.MessageID, SessionID: run.SessionID, AccountID: run.AccountID, Content: tc.text,
+			}, func(e domain.SSEEvent) error {
+				events = append(events, e)
+				if e.Type == "content_delta" && e.Part != nil && e.Part.Product != nil {
+					shown = append(shown, e.Part.Product.ProductID)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
-			if soft {
-				query = "苹果笔记本电脑"
+			text, content, _ := preferenceEventChannels(events)
+			end := events[len(events)-1]
+			if text != content || end.Type != "message_end" || end.Text != text || end.Generation.TerminationReason != "final_complete" ||
+				!strings.HasPrefix(text, tc.answer) || !slices.Equal(shown, tc.wantCards) {
+				t.Fatal(text, content, shown, end)
 			}
-			obs := r.toolSearchProducts(ctx, run, json.RawMessage(fmt.Sprintf(`{"query":%q,"llm_filter_enabled":false,"rerank_model_enabled":false}`, query)))
-			if !obs.OK || !containsString(obs.ProductIDs, "p_nike") {
-				t.Fatal("scoped exclusion spread to other Air products", observationForModel(obs))
+			if tc.negative != "" {
+				if !strings.Contains(text, "\n\n"+excludedProductsNoticeHeading) || strings.Count(text, "MacBook Air，标价 ¥8999（品牌“苹果”）") != 1 {
+					t.Fatal(text)
+				}
+			} else if text != tc.answer {
+				t.Fatal(text)
 			}
-			if !soft && obs.Result["negative_applied"] != false {
-				t.Fatal("historical selection applied to a new topic", observationForModel(obs))
+			if wantSearch && (modelCalls != 2 || spy.calls[toolSearchProducts] != priorSearches+1) ||
+				!wantSearch && (modelCalls != 1 || spy.calls[toolSearchProducts] != priorSearches) {
+				t.Fatal(modelCalls, spy.calls)
 			}
-			if soft && (containsString(obs.ProductIDs, "p_air") || obs.Result["negative_applied"] != true) {
-				t.Fatal("soft preference was not filtered in the same selection", observationForModel(obs))
-			}
-			_ = s
 		})
 	}
 }
 
-func TestProductPreferenceUncoveredWordingCannotBeLostOnRetry(t *testing.T) {
-	for _, failed := range []bool{false, true} {
-		t.Run(fmt.Sprint(failed), func(t *testing.T) {
-			r, s, run, ctx := preferenceFixture(t, "Air我已断念")
-			calls := 0
-			if failed {
-				r.llm.http.Transport = writeToolRoundTripper(func(*http.Request) (*http.Response, error) { calls++; return memoryHTTPResponse(`{"claim":`), nil })
-			} else {
-				preferenceModel(t, r, "exclude", "Air", nil, &calls)
-			}
-			first := searchPreference(r, ctx, run, true)
-			n := calls
-			second := searchPreference(r, ctx, run, false)
-			if calls != n {
-				t.Fatal("cleared negative restarted semantic confirmation", calls, n)
-			}
-			if failed {
-				if !first.OK || !second.OK || !containsString(second.ProductIDs, "p_air") || s.calls[toolSearchProducts] != 2 {
-					t.Fatal("unknown wording blocked recommendations", observationForModel(first), observationForModel(second))
-				}
-			} else if !first.OK || !second.OK || containsString(second.ProductIDs, "p_air") || second.Result["negative_applied"] != true {
-				t.Fatal("confirmed constraint depended on a cue word", observationForModel(second))
-			}
-		})
+func TestProductToolNegativeMatchesCatalogFields(t *testing.T) {
+	negative := productSearchArguments{Brands: []string{"苹果"}, Terms: []string{"Air"}, Categories: []string{"电脑"}, Features: []string{"降噪"}}
+	categories := []domain.Category{{CategoryID: "computers", Name: "电脑", Children: []domain.Category{{CategoryID: "laptops", Name: "笔记本"}}}}
+	filter := newProductNegativeFilter(negative, []string{"Apple 苹果", "Pineapple"}, categories)
+	products := []domain.ProductCard{
+		{ProductID: "brand", Brand: "Apple", Name: "平板"},
+		{ProductID: "term", Name: "Nike Air Max"},
+		{ProductID: "category", CategoryID: "laptops", Name: "便携设备"},
+		{ProductID: "feature", Name: "耳机", SellingPoints: []string{"主动降噪"}},
+		{ProductID: "keep", Brand: "Pineapple", Name: "Chair AirPods 支架"},
+	}
+	kept, dropped, excluded := filter.apply(products)
+	if !slices.Equal(productCardIDs(kept), []string{"keep"}) || !slices.Equal(dropped, []string{"brand", "term", "category", "feature"}) {
+		t.Fatal(kept, dropped)
+	}
+	for i, reason := range []string{"品牌“苹果”", "商品词“Air”", "类目“电脑”", "特征“降噪”"} {
+		if !slices.Equal(excluded[i].Reasons, []string{reason}) {
+			t.Fatal(excluded)
+		}
+	}
+	args, err := decodeReadToolArguments(toolSearchProducts, json.RawMessage(`{"query":"耳机","negative":{"features":["降噪"]}}`))
+	if err != nil || !slices.Equal(args.Negative.Features, []string{"降噪"}) {
+		t.Fatal(args, err)
+	}
+	_, err = decodeReadToolArguments(toolSearchProducts, json.RawMessage(`{"query":"耳机","constraints":{"features":["降噪"]}}`))
+	if err == nil || err.Field != "constraints.features" {
+		t.Fatal(err)
+	}
+}
+
+func TestProductNegativeRevokesCardFromEarlierSearch(t *testing.T) {
+	const query = "推荐笔记本，苹果先不考虑"
+	r, spy, run, ctx := preferenceFixture(t, query)
+	spy.recallSet = true
+	spy.recall = []domain.ProductCard{
+		{ProductID: "p_air", Name: "MacBook Air", Brand: "Apple", Price: "8999"},
+		{ProductID: "p_other", Name: "ThinkBook 笔记本", Brand: "Lenovo", Price: "4999"},
+	}
+	spy.products = spy.recall
+	replies := []string{
+		`{"type":"tool_call","tool":"search_products","arguments":{"query":"笔记本"}}`,
+		`{"type":"tool_call","tool":"search_products","arguments":{"query":"笔记本电脑","negative":{"brands":["苹果"]}}}`,
+		`<final>看看这款 ThinkBook。<item>p_air</item><item>p_other</item></final>`,
+	}
+	step := 0
+	r.llm.http.Transport = writeToolRoundTripper(func(*http.Request) (*http.Response, error) {
+		if step == len(replies) {
+			return nil, fmt.Errorf("unexpected extra model call")
+		}
+		response := readModelResponse(replies[step])
+		step++
+		return response, nil
+	})
+	var shown []string
+	result, err := r.runReactAgent(ctx, run, readToolPlan(toolSearchProducts), query, nil, func(e domain.SSEEvent) error {
+		if e.Type == "content_delta" && e.Part != nil && e.Part.Product != nil {
+			shown = append(shown, e.Part.Product.ProductID)
+		}
+		return nil
+	})
+	if err != nil || !slices.Equal(shown, []string{"p_other"}) || !slices.Equal(result.ProductIDs, shown) ||
+		len(result.Observations) != 2 || !slices.Contains(result.Observations[0].ProductIDs, "p_air") ||
+		!slices.Contains(result.Observations[1].DroppedProductIDs, "p_air") ||
+		strings.Count(result.LastText, "MacBook Air，标价 ¥8999（品牌“苹果”）") != 1 {
+		t.Fatal(err, result, shown)
 	}
 }
