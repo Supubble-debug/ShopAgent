@@ -38,14 +38,6 @@ type ProductUserSourceReader interface {
 	ProductUserSources(ctx context.Context, accountID, runID string, since time.Time, limit int) (domain.ProductUserSources, error)
 }
 
-type CartCatalogReader interface {
-	LookupCartProducts(ctx context.Context, anchor string) ([]domain.ProductCard, bool, error)
-}
-
-type CartProductReader interface {
-	GetCartProduct(ctx context.Context, productID string) (domain.ProductDetail, []domain.ProductSKU, bool, error)
-}
-
 type RunExecutionGuard interface {
 	CheckRunExecution(ctx context.Context, accountID, runID string) error
 }
@@ -74,8 +66,6 @@ var (
 	_ ProductBrandLabelReader    = (*MySQLStore)(nil)
 	_ ProductRerankDetailReader  = (*MySQLStore)(nil)
 	_ ProductUserSourceReader    = (*MySQLStore)(nil)
-	_ CartCatalogReader          = (*MySQLStore)(nil)
-	_ CartProductReader          = (*MySQLStore)(nil)
 	_ RunExecutionGuard          = (*MySQLStore)(nil)
 	_ RunExecutionDeadlineReader = (*MySQLStore)(nil)
 	_ StructuredMemoryStore      = (*MySQLStore)(nil)
