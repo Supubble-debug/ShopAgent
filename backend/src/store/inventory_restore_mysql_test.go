@@ -17,29 +17,46 @@ const (
 	inventoryRestoreQuantity  = 5
 )
 
+func setInventoryStock(t *testing.T, s *MySQLStore, productID, skuID string, quantity int) {
+	t.Helper()
+	for _, update := range []struct {
+		query string
+		args  []any
+	}{
+		{`UPDATE products SET stock_quantity=?,stock_status='in_stock' WHERE product_id=?`, []any{quantity, productID}},
+		{`UPDATE product_skus SET stock_quantity=?,stock_status='in_stock' WHERE product_id=? AND sku_id=?`, []any{quantity, productID, skuID}},
+	} {
+		if _, err := s.db.Exec(update.query, update.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func inventoryStockFixture(t *testing.T, quantity int) *MySQLStore {
+	t.Helper()
+	s := operationStoreFixture(t)
+	setInventoryStock(t, s, inventoryRestoreProductID, inventoryRestoreSKUID, quantity)
+	return s
+}
+
 // inventoryRestoreFixture starts from a stock level that is fully consumed by
 // the test order, so out_of_stock and the exact restoration boundary are real.
 func inventoryRestoreFixture(t *testing.T) *MySQLStore {
 	t.Helper()
-	s := operationStoreFixture(t)
-	for _, query := range []string{
-		`UPDATE products SET stock_quantity=5,stock_status='in_stock' WHERE product_id='p_mouse_001'`,
-		`UPDATE product_skus SET stock_quantity=5,stock_status='in_stock' WHERE product_id='p_mouse_001' AND sku_id='sku_mouse_001'`,
-	} {
-		if _, err := s.db.Exec(query); err != nil {
-			t.Fatal(err)
-		}
+	return inventoryStockFixture(t, inventoryRestoreQuantity)
+}
+
+func addInventoryCartItem(t *testing.T, s *MySQLStore, productID, skuID string, quantity int) {
+	t.Helper()
+	if _, ok := s.AddCartItem(context.Background(), inventoryRestoreAccountID, productID, skuID, quantity); !ok {
+		t.Fatalf("add cart item %s/%s qty=%d", productID, skuID, quantity)
 	}
-	return s
 }
 
 func inventoryRestoreOrder(t *testing.T, s *MySQLStore) domain.Order {
 	t.Helper()
-	ctx := context.Background()
-	if _, ok := s.AddCartItem(ctx, inventoryRestoreAccountID, inventoryRestoreProductID, inventoryRestoreSKUID, inventoryRestoreQuantity); !ok {
-		t.Fatal("seed cart")
-	}
-	orders, ok := s.CreateOrderFromCart(ctx, inventoryRestoreAccountID)
+	addInventoryCartItem(t, s, inventoryRestoreProductID, inventoryRestoreSKUID, inventoryRestoreQuantity)
+	orders, ok := s.CreateOrderFromCart(context.Background(), inventoryRestoreAccountID)
 	if !ok || len(orders) != 1 || len(orders[0].Items) != 1 {
 		t.Fatalf("seed checkout: ok=%v orders=%+v", ok, orders)
 	}
@@ -56,22 +73,27 @@ func inventoryRestoreOrder(t *testing.T, s *MySQLStore) domain.Order {
 	return order
 }
 
-func assertInventoryRestoreState(t *testing.T, s *MySQLStore, quantity int, status string) {
+func assertProductAndSKUStock(t *testing.T, s *MySQLStore, productID, skuID string, quantity int, status string) {
 	t.Helper()
 	var productQuantity, skuQuantity int
 	var productStatus, skuStatus string
-	if err := s.db.QueryRow(`SELECT stock_quantity,stock_status FROM products WHERE product_id=?`, inventoryRestoreProductID).Scan(&productQuantity, &productStatus); err != nil {
+	if err := s.db.QueryRow(`SELECT stock_quantity,stock_status FROM products WHERE product_id=?`, productID).Scan(&productQuantity, &productStatus); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.db.QueryRow(`SELECT stock_quantity,stock_status FROM product_skus WHERE product_id=? AND sku_id=?`, inventoryRestoreProductID, inventoryRestoreSKUID).Scan(&skuQuantity, &skuStatus); err != nil {
+	if err := s.db.QueryRow(`SELECT stock_quantity,stock_status FROM product_skus WHERE product_id=? AND sku_id=?`, productID, skuID).Scan(&skuQuantity, &skuStatus); err != nil {
 		t.Fatal(err)
 	}
 	if productQuantity != quantity || productStatus != status {
-		t.Fatalf("product stock=%d status=%q want stock=%d status=%q", productQuantity, productStatus, quantity, status)
+		t.Fatalf("product %s stock=%d status=%q want stock=%d status=%q", productID, productQuantity, productStatus, quantity, status)
 	}
 	if skuQuantity != quantity || skuStatus != status {
-		t.Fatalf("sku stock=%d status=%q want stock=%d status=%q", skuQuantity, skuStatus, quantity, status)
+		t.Fatalf("sku %s stock=%d status=%q want stock=%d status=%q", skuID, skuQuantity, skuStatus, quantity, status)
 	}
+}
+
+func assertInventoryRestoreState(t *testing.T, s *MySQLStore, quantity int, status string) {
+	t.Helper()
+	assertProductAndSKUStock(t, s, inventoryRestoreProductID, inventoryRestoreSKUID, quantity, status)
 }
 
 func assertOrderStatus(t *testing.T, s *MySQLStore, orderID, status string) {
@@ -106,6 +128,83 @@ func TestCancelOrderRestoresProductAndSKUStockMySQL(t *testing.T) {
 
 	var paymentStatus string
 	if err := s.db.QueryRow(`SELECT status FROM payments WHERE order_id=?`, order.OrderID).Scan(&paymentStatus); err != nil || paymentStatus != "failed" {
+		t.Fatalf("payment status=%q err=%v", paymentStatus, err)
+	}
+}
+
+// MySQL evaluates single-table UPDATE assignments from left to right. The
+// status expression must therefore test the already-decremented value, not
+// subtract the ordered quantity a second time and mark remaining stock as
+// out_of_stock.
+func TestPartialDeductionKeepsInStockStatusMySQL(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		quantity  int
+		remaining int
+	}{
+		{name: "buy_5_of_10", quantity: 5, remaining: 5},
+		{name: "buy_6_of_10", quantity: 6, remaining: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := inventoryStockFixture(t, 10)
+			ctx := context.Background()
+			addInventoryCartItem(t, s, inventoryRestoreProductID, inventoryRestoreSKUID, tc.quantity)
+			orders, ok := s.CreateOrderFromCart(ctx, inventoryRestoreAccountID)
+			if !ok || len(orders) != 1 || len(orders[0].Items) != 1 {
+				t.Fatalf("checkout: ok=%v orders=%+v", ok, orders)
+			}
+			assertProductAndSKUStock(t, s, inventoryRestoreProductID, inventoryRestoreSKUID, tc.remaining, "in_stock")
+
+			if _, ok := s.CancelOrder(ctx, inventoryRestoreAccountID, orders[0].OrderID, "用户取消"); !ok {
+				t.Fatal("cancel failed")
+			}
+			assertProductAndSKUStock(t, s, inventoryRestoreProductID, inventoryRestoreSKUID, 10, "in_stock")
+		})
+	}
+}
+
+func TestCancelOrderRestoresMultipleProductsAndSKUsMySQL(t *testing.T) {
+	s := operationStoreFixture(t)
+	ctx := context.Background()
+	setInventoryStock(t, s, inventoryRestoreProductID, inventoryRestoreSKUID, 10)
+	setInventoryStock(t, s, "p_001", "sku_001", 7)
+	addInventoryCartItem(t, s, inventoryRestoreProductID, inventoryRestoreSKUID, 5)
+	addInventoryCartItem(t, s, "p_001", "sku_001", 6)
+
+	orders, ok := s.CreateOrderFromCart(ctx, inventoryRestoreAccountID)
+	if !ok || len(orders) != 1 || len(orders[0].Items) != 2 {
+		t.Fatalf("multi-product checkout: ok=%v orders=%+v", ok, orders)
+	}
+	assertProductAndSKUStock(t, s, inventoryRestoreProductID, inventoryRestoreSKUID, 5, "in_stock")
+	assertProductAndSKUStock(t, s, "p_001", "sku_001", 1, "in_stock")
+
+	if _, ok := s.CancelOrder(ctx, inventoryRestoreAccountID, orders[0].OrderID, "用户取消"); !ok {
+		t.Fatal("cancel failed")
+	}
+	assertProductAndSKUStock(t, s, inventoryRestoreProductID, inventoryRestoreSKUID, 10, "in_stock")
+	assertProductAndSKUStock(t, s, "p_001", "sku_001", 7, "in_stock")
+}
+
+// A cancellation must roll back the stock restoration if the payment update
+// cannot complete. Here the payment is no longer pending, so cancelOrderTx
+// fails after restoring stock and the transaction must revert to the reserved
+// (deducted) state.
+func TestCancelOrderPaymentMismatchRollsBackStockRestoreMySQL(t *testing.T) {
+	s := inventoryRestoreFixture(t)
+	ctx := context.Background()
+	order := inventoryRestoreOrder(t, s)
+	if _, err := s.db.Exec(`UPDATE payments SET status='success' WHERE order_id=?`, order.OrderID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := s.CancelOrder(ctx, inventoryRestoreAccountID, order.OrderID, "用户取消"); ok {
+		t.Fatal("cancel unexpectedly succeeded with a non-pending payment")
+	}
+	assertOrderStatus(t, s, order.OrderID, "pending_payment")
+	assertInventoryRestoreState(t, s, 0, "out_of_stock")
+
+	var paymentStatus string
+	if err := s.db.QueryRow(`SELECT status FROM payments WHERE order_id=?`, order.OrderID).Scan(&paymentStatus); err != nil || paymentStatus != "success" {
 		t.Fatalf("payment status=%q err=%v", paymentStatus, err)
 	}
 }

@@ -2232,10 +2232,10 @@ func (s *MySQLStore) reserveOrderStock(ctx context.Context, tx *sql.Tx, productI
 		result, err := tx.ExecContext(ctx, `
 			UPDATE product_skus
 			SET stock_quantity = stock_quantity - ?,
-				stock_status = CASE WHEN stock_quantity - ? <= 0 THEN 'out_of_stock' ELSE stock_status END,
+				stock_status = CASE WHEN stock_quantity <= 0 THEN 'out_of_stock' ELSE stock_status END,
 				updated_at = ?
 			WHERE product_id = ? AND sku_id = ? AND stock_quantity >= ?
-		`, quantity, quantity, now, productID, skuID, quantity)
+		`, quantity, now, productID, skuID, quantity)
 		if err != nil {
 			return false
 		}
@@ -2247,10 +2247,10 @@ func (s *MySQLStore) reserveOrderStock(ctx context.Context, tx *sql.Tx, productI
 	result, err := tx.ExecContext(ctx, `
 		UPDATE products
 		SET stock_quantity = stock_quantity - ?,
-			stock_status = CASE WHEN stock_quantity - ? <= 0 THEN 'out_of_stock' ELSE stock_status END,
+			stock_status = CASE WHEN stock_quantity <= 0 THEN 'out_of_stock' ELSE stock_status END,
 			updated_at = ?
 		WHERE product_id = ? AND stock_quantity >= ?
-	`, quantity, quantity, now, productID, quantity)
+	`, quantity, now, productID, quantity)
 	if err != nil {
 		return false
 	}
@@ -2300,20 +2300,20 @@ func (s *MySQLStore) restoreOrderStockTx(ctx context.Context, tx *sql.Tx, orderI
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE product_skus
 				SET stock_quantity = stock_quantity + ?,
-					stock_status = CASE WHEN stock_quantity + ? > 0 AND stock_status = 'out_of_stock' THEN 'in_stock' ELSE stock_status END,
+					stock_status = CASE WHEN stock_quantity > 0 AND stock_status = 'out_of_stock' THEN 'in_stock' ELSE stock_status END,
 					updated_at = ?
 				WHERE product_id = ? AND sku_id = ?
-			`, item.quantity, item.quantity, now, item.productID, item.skuID); err != nil {
+			`, item.quantity, now, item.productID, item.skuID); err != nil {
 				return false
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE products
 			SET stock_quantity = stock_quantity + ?,
-				stock_status = CASE WHEN stock_quantity + ? > 0 AND stock_status = 'out_of_stock' THEN 'in_stock' ELSE stock_status END,
+				stock_status = CASE WHEN stock_quantity > 0 AND stock_status = 'out_of_stock' THEN 'in_stock' ELSE stock_status END,
 				updated_at = ?
 			WHERE product_id = ?
-		`, item.quantity, item.quantity, now, item.productID); err != nil {
+		`, item.quantity, now, item.productID); err != nil {
 			return false
 		}
 	}
