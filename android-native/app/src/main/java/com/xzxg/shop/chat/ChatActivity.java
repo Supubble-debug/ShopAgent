@@ -1,6 +1,12 @@
 package com.xzxg.shop.chat;
 
+import static com.xzxg.shop.chat.ChatMessageRenderController.isCartStateBlock;
+import static com.xzxg.shop.chat.ChatMessageRenderController.jsonArray;
+import static com.xzxg.shop.chat.ChatMessageRenderController.sanitizeAgentMarkdown;
+import static com.xzxg.shop.chat.ChatMessageRenderController.trimDanglingProductPunctuation;
+
 import com.xzxg.shop.BuildConfig;
+import com.xzxg.shop.chat.ChatMessageRenderController.RenderedMarkdown;
 import com.xzxg.shop.chat.ChatAttachmentController.PendingAttachment;
 import com.xzxg.shop.chat.ChatAttachmentViewController.UploadingMessageViewState;
 import com.xzxg.shop.account.AccountActivity;
@@ -32,8 +38,6 @@ import com.xzxg.shop.voice.VoiceInputController.SpeechMode;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.Manifest;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -75,15 +79,11 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.Deque;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Random;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 public class ChatActivity extends BaseShopActivity {
     private static final int BG_COLOR = 0xFFF8F9FB;
@@ -119,12 +119,11 @@ public class ChatActivity extends BaseShopActivity {
     private ImageLoader imageLoader;
     private ChatAttachmentController attachmentController;
     private ChatAttachmentViewController attachmentViews;
-    private ChatMarkdownRenderer markdownRenderer;
     private VoiceInputController voiceController;
     private TtsController ttsController;
     private AgentStreamController streamController;
     private ChatHistoryDrawer historyDrawer;
-    private AgentMessageRenderer messageRenderer;
+    private ChatMessageRenderController messageViews;
     private ChatThinkingViewController thinkingViews;
     private FrameLayout root;
     private View statusBarScrim;
@@ -158,14 +157,10 @@ public class ChatActivity extends BaseShopActivity {
     private TextView activeAssistantFormCodeText;
     private JSONArray activeAssistantBlocks = new JSONArray();
     private JSONArray activeAssistantSegments = new JSONArray();
-    private View activeCartStateCard;
     private boolean hasReceivedThinkingDelta;
     private boolean loggedMissingThinkingDelta;
     private JSONArray activeFollowups = new JSONArray();
-    private View activeFollowupsView;
     private String activePage = "chat";
-    private final Map<String, JSONObject> productDetailCache = new HashMap<>();
-    private final Set<String> activeRenderedProductIds = new HashSet<>();
     private final Object sessionSyncLock = new Object();
     private final Deque<SessionSyncJob> sessionSyncQueue = new ArrayDeque<>();
     private boolean sessionSyncRunning;
@@ -224,7 +219,6 @@ public class ChatActivity extends BaseShopActivity {
         attachmentViews = new ChatAttachmentViewController(this, attachmentController, api, sessionStore,
                 this::currentPendingAttachments, this::hideKeyboard, this::updateInputActionButtonState,
                 this::toastLine, this::enableCopy);
-        markdownRenderer = new ChatMarkdownRenderer(this, markdown -> sanitizeAgentMarkdown(markdown).visibleMarkdown, this::enableCopy);
         voiceController = new VoiceInputController();
         ttsController = new TtsController(sessionStore, api, new TtsPlaybackController(this));
         ttsController.setListener(new TtsController.Listener() {
@@ -241,17 +235,19 @@ public class ChatActivity extends BaseShopActivity {
         streamController = new AgentStreamController();
         thinkingViews = new ChatThinkingViewController(this, () -> chatScroll, this::scrollBottom, this::appendThinkingSegment);
         historyDrawer = new ChatHistoryDrawer(chatStore);
-        messageRenderer = new AgentMessageRenderer(this, api, imageLoader, markdownRenderer, this::enableCopy, this::navigateRoute, new AgentMessageRenderer.ProductActions() {
-            @Override
-            public void openDetail(String productId) {
-                openProductDetailActivity(productId);
-            }
+        messageViews = new ChatMessageRenderController(this, api, imageLoader, thinkingViews,
+                this::scrollBottom, this::toastLine, this::fillInputFromFollowup, this::navigateRoute,
+                new AgentMessageRenderer.ProductActions() {
+                    @Override
+                    public void openDetail(String productId) {
+                        openProductDetailActivity(productId);
+                    }
 
-            @Override
-            public void addToCart(JSONObject item, Button sourceButton) {
-                ChatActivity.this.addProductToCart(item, sourceButton);
-            }
-        });
+                    @Override
+                    public void addToCart(JSONObject item, Button sourceButton) {
+                        ChatActivity.this.addProductToCart(item, sourceButton);
+                    }
+                });
         createFreshLocalSession();
         if (handleInitialRoute(getIntent())) {
             return;
@@ -639,7 +635,7 @@ public class ChatActivity extends BaseShopActivity {
         chatList.addView(suggestions, suggestionParams);
         renderHomeSuggestions(suggestions, null);
 
-        activeRenderedProductIds.clear();
+        messageViews.clearRenderedProductIds();
         renderStoredMessagesIfAny();
 
         return chatScroll;
@@ -1255,17 +1251,6 @@ public class ChatActivity extends BaseShopActivity {
         }
     }
 
-    private String trimDanglingProductPunctuation(String text) {
-        if (text == null) {
-            return "";
-        }
-        return text.replaceAll("[\\s，。、、,.;；:：]+$", "");
-    }
-
-    private boolean isOnlyDanglingProductPunctuation(String text) {
-        return text != null && text.trim().matches("[，。、、,.;；:：]+");
-    }
-
     private void removeDanglingPunctuationFromActiveAssistant() {
         if (activeAssistant == null || activeAssistantMarkdown == null) {
             return;
@@ -1277,25 +1262,6 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantMarkdown = new StringBuilder(trimmed);
         RenderedMarkdown rendered = sanitizeAgentMarkdown(trimmed);
         MarkdownRenderer.setMarkdown(activeAssistant, rendered.visibleMarkdown);
-    }
-
-    private void removeDanglingPunctuationFromHistoricalBubble(LinearLayout bubble) {
-        if (bubble == null || bubble.getChildCount() == 0) {
-            return;
-        }
-        View last = bubble.getChildAt(bubble.getChildCount() - 1);
-        if (!(last instanceof TextView)) {
-            return;
-        }
-        TextView textView = (TextView) last;
-        String trimmed = trimDanglingProductPunctuation(textView.getText().toString());
-        if (trimmed.trim().isEmpty()) {
-            bubble.removeView(last);
-            return;
-        }
-        if (!trimmed.equals(textView.getText().toString())) {
-            MarkdownRenderer.setMarkdown(textView, sanitizeAgentMarkdown(trimmed).visibleMarkdown);
-        }
     }
 
     private int currentTopSafeInset() {
@@ -1943,12 +1909,12 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantBlocks = new JSONArray();
         activeAssistantSegments = new JSONArray();
         thinkingViews.resetForAnswer();
-        activeCartStateCard = null;
+        messageViews.clearActiveCartStateCard();
         hasReceivedThinkingDelta = false;
         loggedMissingThinkingDelta = false;
         activeFollowups = new JSONArray();
-        activeFollowupsView = null;
-        activeRenderedProductIds.clear();
+        messageViews.clearActiveFollowupsView();
+        messageViews.clearRenderedProductIds();
         if (ttsController != null && !restoringAnswerSnapshot) {
             ttsController.startAssistantStream();
         }
@@ -2189,9 +2155,9 @@ public class ChatActivity extends BaseShopActivity {
         }
         if (activeAssistant == null) {
             LinearLayout bubble = ensureActiveAssistantMessageBubble(chatList);
-            enableCopyProvider(bubble, this::activeAssistantCopyMarkdown);
-            activeAssistant = assistantBubbleText("");
-            enableCopyProvider(activeAssistant, this::activeAssistantCopyMarkdown);
+            messageViews.enableCopyProvider(bubble, this::activeAssistantCopyMarkdown);
+            activeAssistant = messageViews.assistantBubbleText("");
+            messageViews.enableCopyProvider(activeAssistant, this::activeAssistantCopyMarkdown);
             bubble.addView(activeAssistant, new LinearLayout.LayoutParams(-1, -2));
             activeAssistantMarkdown = new StringBuilder();
         }
@@ -2206,7 +2172,7 @@ public class ChatActivity extends BaseShopActivity {
         if (ttsController != null && !restoringAnswerSnapshot) {
             ttsController.appendAssistantMarkdownDelta(delta);
         }
-        int tableStart = findMarkdownTableStart(activeAssistantMarkdown.toString());
+        int tableStart = messageViews.findMarkdownTableStart(activeAssistantMarkdown.toString());
         if (tableStart >= 0) {
             String current = activeAssistantMarkdown.toString();
             String before = current.substring(0, tableStart);
@@ -2288,26 +2254,20 @@ public class ChatActivity extends BaseShopActivity {
             return;
         }
         LinearLayout bubble = ensureActiveAssistantMessageBubble(chatList);
-        if (!containsMarkdownTable(markdown)) {
-            TextView textView = assistantBubbleText("");
-            enableCopy(textView, markdown);
-            MarkdownRenderer.setMarkdown(textView, sanitizeAgentMarkdown(markdown).visibleMarkdown);
-            bubble.addView(textView, new LinearLayout.LayoutParams(-1, -2));
+        if (!messageViews.containsMarkdownTable(markdown)) {
+            messageViews.addAssistantMarkdownText(bubble, markdown);
             appendTextSegment(markdown);
             appendFormMarkdownToFull(markdown, appendFullMarkdown);
             scrollBottom();
             return;
         }
-        for (ChatMarkdownRenderer.Part part : splitMarkdownParts(markdown)) {
+        for (ChatMarkdownRenderer.Part part : messageViews.splitMarkdownParts(markdown)) {
             if (part.table) {
-                addMarkdownTableToBubble(bubble, part.content);
+                messageViews.addMarkdownTableToBubble(bubble, part.content);
                 appendTableSegment(part.content);
                 appendFormMarkdownToFull(part.content, appendFullMarkdown);
             } else if (!part.content.trim().isEmpty()) {
-                TextView textView = assistantBubbleText("");
-                enableCopy(textView, part.content);
-                MarkdownRenderer.setMarkdown(textView, sanitizeAgentMarkdown(part.content).visibleMarkdown);
-                bubble.addView(textView, new LinearLayout.LayoutParams(-1, -2));
+                messageViews.addAssistantMarkdownText(bubble, part.content);
                 appendTextSegment(part.content);
                 appendFormMarkdownToFull(part.content, appendFullMarkdown);
             }
@@ -2389,7 +2349,7 @@ public class ChatActivity extends BaseShopActivity {
         hasReceivedThinkingDelta = false;
         loggedMissingThinkingDelta = false;
         activeFollowups = new JSONArray();
-        activeFollowupsView = null;
+        messageViews.clearActiveFollowupsView();
         streamController.reset();
         updateInputActionButtonState();
         toastLine("消息已提交过，正在刷新会话");
@@ -2413,7 +2373,7 @@ public class ChatActivity extends BaseShopActivity {
         if (activeAssistant != null && activeAssistantMessageBubble == null) {
             MarkdownRenderer.setMarkdown(activeAssistant, visibleMarkdown);
         }
-        bindFinishedAssistantCopy(markdown);
+        messageViews.bindFinishedAssistantCopy(activeAssistant, activeAssistantMessageBubble, markdown);
         renderItemRefs(rendered.itemIds, chatList);
         saveAssistantTurnForActiveStream(ownerLocalSessionId, visibleMarkdown, activeAssistantBlocks.toString(), activeFollowups.toString(), activeAssistantSegments.toString(), status);
         enqueueSessionSync(ownerLocalSessionId, streamController.activeServerSessionId(), streamController.activeTitle(), visibleMarkdown);
@@ -2434,7 +2394,7 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantSegments = new JSONArray();
         thinkingViews.clearActiveView();
         activeFollowups = new JSONArray();
-        activeFollowupsView = null;
+        messageViews.clearActiveFollowupsView();
         removeLoadingBubbleIfNeeded();
         streamController.reset();
         updateInputActionButtonState();
@@ -2497,7 +2457,7 @@ public class ChatActivity extends BaseShopActivity {
         if (activeAssistant != null && activeAssistantMessageBubble == null) {
             MarkdownRenderer.setMarkdown(activeAssistant, visibleMarkdown);
         }
-        bindFinishedAssistantCopy(markdown);
+        messageViews.bindFinishedAssistantCopy(activeAssistant, activeAssistantMessageBubble, markdown);
         saveAssistantTurnForActiveStream(ownerLocalSessionId, visibleMarkdown, activeAssistantBlocks.toString(), activeFollowups.toString(), activeAssistantSegments.toString(), "canceled");
         if (ownerLocalSessionId.equals(localSessionId)) {
             addChatSystemLine("已停止生成");
@@ -2517,7 +2477,7 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantSegments = new JSONArray();
         thinkingViews.clearActiveView();
         activeFollowups = new JSONArray();
-        activeFollowupsView = null;
+        messageViews.clearActiveFollowupsView();
         streamController.reset();
         if (actionButton != null) {
             actionButton.setEnabled(true);
@@ -2610,7 +2570,7 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantSegments = new JSONArray();
         thinkingViews.clearActiveView();
         activeFollowups = new JSONArray();
-        activeFollowupsView = null;
+        messageViews.clearActiveFollowupsView();
         removeLoadingBubbleIfNeeded();
         updateInputActionButtonState();
     }
@@ -2654,7 +2614,7 @@ public class ChatActivity extends BaseShopActivity {
         activeAssistantSegments = new JSONArray();
         thinkingViews.clearActiveView();
         activeFollowups = new JSONArray();
-        activeFollowupsView = null;
+        messageViews.clearActiveFollowupsView();
         updateInputActionButtonState();
     }
 
@@ -2826,14 +2786,14 @@ public class ChatActivity extends BaseShopActivity {
         String rawMarkdown = activeAssistantMarkdown.toString();
         RenderedMarkdown rendered = sanitizeAgentMarkdown(activeAssistantMarkdown.toString());
         if (!rendered.visibleMarkdown.trim().isEmpty()) {
-            if (allowTableSplit && activeAssistant != null && containsMarkdownTable(rendered.visibleMarkdown)) {
+            if (allowTableSplit && activeAssistant != null && messageViews.containsMarkdownTable(rendered.visibleMarkdown)) {
                 ViewGroup parent = (ViewGroup) activeAssistant.getParent();
                 if (parent instanceof LinearLayout) {
                     ((LinearLayout) parent).removeView(activeAssistant);
-                    addMarkdownPartsToBubble((LinearLayout) parent, rendered.visibleMarkdown);
+                    messageViews.addMarkdownPartsToBubble((LinearLayout) parent, rendered.visibleMarkdown);
                 } else if (activeAssistantMessageBubble == null) {
                     chatList.removeView(activeAssistant);
-                    addMarkdownPartsBubbleTo(rendered.visibleMarkdown, chatList);
+                    messageViews.addMarkdownPartsBubbleTo(rendered.visibleMarkdown, chatList);
                 }
             }
             JSONObject segment = new JSONObject();
@@ -2882,10 +2842,6 @@ public class ChatActivity extends BaseShopActivity {
         }
     }
 
-    private boolean isCartStateBlock(JSONObject block) {
-        return block != null && "cart_state".equals(block.optString("type"));
-    }
-
     private JSONArray withoutCartStateBlocks(JSONArray blocks) {
         JSONArray filtered = new JSONArray();
         if (blocks == null) {
@@ -2916,33 +2872,6 @@ public class ChatActivity extends BaseShopActivity {
             filtered.put(segment);
         }
         return filtered;
-    }
-
-    private int lastCartStateSegmentIndex(JSONArray segments) {
-        int index = -1;
-        if (segments == null) {
-            return index;
-        }
-        for (int i = 0; i < segments.length(); i++) {
-            JSONObject segment = segments.optJSONObject(i);
-            if (segment != null && "block".equals(segment.optString("type")) && isCartStateBlock(segment.optJSONObject("block"))) {
-                index = i;
-            }
-        }
-        return index;
-    }
-
-    private int lastCartStateBlockIndex(JSONArray blocks) {
-        int index = -1;
-        if (blocks == null) {
-            return index;
-        }
-        for (int i = 0; i < blocks.length(); i++) {
-            if (isCartStateBlock(blocks.optJSONObject(i))) {
-                index = i;
-            }
-        }
-        return index;
     }
 
     private void appendTextSegment(String markdown) {
@@ -2977,478 +2906,25 @@ public class ChatActivity extends BaseShopActivity {
 
     private void renderAgentBlock(JSONObject block, LinearLayout parent) {
         removeLoadingBubbleIfNeeded();
-        if (block == null || parent == null) {
-            return;
-        }
-        String type = block.optString("type");
-        if ("markdown".equals(type)) {
-            TextView bubble = addBubbleTo(block.optString("content", ""), false, parent);
-            MarkdownRenderer.setMarkdown(bubble, sanitizeAgentMarkdown(block.optString("content", "")).visibleMarkdown);
-            return;
-        }
-        if ("product_card".equals(type)) {
-            JSONObject product = block.optJSONObject("product");
-            if (product != null) {
-                String productId = messageRenderer.productField(product, "productId", "product_id", "id", "");
-                if (!productId.isEmpty()) {
-                    if (activeRenderedProductIds.contains(productId)) {
-                        return;
-                    }
-                    activeRenderedProductIds.add(productId);
-                }
-                LinearLayout bubble = ensureActiveAssistantMessageBubble(parent);
-                bubble.addView(messageRenderer.productCard(product));
-                scrollBottom();
-            }
-            return;
-        }
-        if ("product_refs".equals(type)) {
-            renderProductRefs(block.optJSONArray("product_ids"), ensureActiveAssistantMessageBubble(parent));
-            return;
-        }
-        if ("comparison_table".equals(type)) {
-            parent.addView(messageRenderer.comparisonCard(block));
-            scrollBottom();
-            return;
-        }
-        if ("citation".equals(type)) {
-            parent.addView(messageRenderer.citationCard(block.optJSONObject("citation")));
-            scrollBottom();
-            return;
-        }
-        if ("citation_refs".equals(type)) {
-            return;
-        }
-        if ("warning".equals(type)) {
-            parent.addView(messageRenderer.warningCard(block.optString("message", block.optString("content", ""))));
-            scrollBottom();
-            return;
-        }
-        if ("cart_state".equals(type)) {
-            if (activeCartStateCard != null && activeCartStateCard.getParent() instanceof ViewGroup) {
-                ((ViewGroup) activeCartStateCard.getParent()).removeView(activeCartStateCard);
-            }
-            activeCartStateCard = messageRenderer.cartStateCard(block.optJSONObject("cart"));
-            parent.addView(activeCartStateCard);
-            scrollBottom();
-            return;
-        }
-        if ("order_summary".equals(type)) {
-            parent.addView(messageRenderer.orderSummaryCard(block.optJSONArray("orders")));
-            scrollBottom();
-            return;
-        }
-        if ("discount_preview".equals(type)) {
-            parent.addView(messageRenderer.discountPreviewCard(block));
-            scrollBottom();
-            return;
-        }
-        if ("coupon_list".equals(type)) {
-            parent.addView(messageRenderer.couponListCard(block, this::fillInputFromFollowup));
-            scrollBottom();
-            return;
-        }
-        if ("navigation_action".equals(type)) {
-            parent.addView(messageRenderer.navigationActionCard(block));
-            scrollBottom();
-            return;
-        }
-        if ("review_summary".equals(type)) {
-            parent.addView(messageRenderer.reviewSummaryCard(block));
-            scrollBottom();
-            return;
-        }
-        if ("after_sales_policy".equals(type)) {
-            parent.addView(messageRenderer.afterSalesPolicyCard(block));
-            scrollBottom();
-            return;
-        }
-        String content = block.optString("content", "");
-        if (!content.isEmpty()) {
-            addBubbleTo(content, false, parent);
-        } else if (!type.isEmpty()) {
-            parent.addView(messageRenderer.warningCard("暂不支持的内容类型：" + type));
-            scrollBottom();
-        }
-    }
-
-    private void renderProductRefs(JSONArray productIds, LinearLayout parent) {
-        if (productIds == null || parent == null) {
-            return;
-        }
-        for (int i = 0; i < productIds.length(); i++) {
-            String productId = productIds.optString(i, "");
-            renderProductRef(productId, parent);
-        }
+        messageViews.renderAgentBlock(block, parent, this::ensureActiveAssistantMessageBubble);
     }
 
     private void renderItemRefs(JSONArray productIds, LinearLayout parent) {
-        if (productIds == null || productIds.length() == 0) {
-            return;
-        }
-        removeDanglingPunctuationFromActiveAssistant();
-        renderProductRefs(productIds, ensureActiveAssistantMessageBubble(parent));
-    }
-
-    private void renderProductRef(String productId, LinearLayout parent) {
-        if (productId == null || productId.trim().isEmpty() || activeRenderedProductIds.contains(productId)) {
-            return;
-        }
-        activeRenderedProductIds.add(productId);
-        LinearLayout holder = new LinearLayout(this);
-        holder.setOrientation(LinearLayout.VERTICAL);
-        parent.addView(holder, new LinearLayout.LayoutParams(-1, -2));
-        JSONObject cached = productDetailCache.get(productId);
-        if (cached != null) {
-            holder.addView(messageRenderer.productCard(cached));
-            scrollBottom();
-            return;
-        }
-        TextView loading = muted("正在加载商品信息...");
-        holder.addView(loading, new LinearLayout.LayoutParams(-1, dp(32)));
-        new Thread(() -> {
-            try {
-                JSONObject detail = api.productDetail(productId);
-                productDetailCache.put(productId, detail);
-                runOnUiThread(() -> {
-                    if (holder != null) {
-                        holder.removeAllViews();
-                        holder.addView(messageRenderer.productCard(detail));
-                        scrollBottom();
-                    }
-                });
-            } catch (Exception error) {
-                runOnUiThread(() -> {
-                    holder.removeAllViews();
-                    holder.addView(messageRenderer.warningCard("商品信息加载失败：" + productId));
-                    scrollBottom();
-                });
-            }
-        }).start();
-    }
-
-    private void renderAgentBlocks(JSONArray blocks, LinearLayout parent) {
-        if (blocks == null) {
-            return;
-        }
-        for (int i = 0; i < blocks.length(); i++) {
-            JSONObject block = blocks.optJSONObject(i);
-            if (block != null) {
-                renderAgentBlock(block, parent);
-            }
-        }
-    }
-
-    private void renderAgentSegments(JSONArray segments, String fallbackContent, String fallbackBlocks, LinearLayout parent) {
-        HistoricalMessageRenderContext context = new HistoricalMessageRenderContext(parent, assistantOriginalMarkdown(segments, fallbackContent, fallbackBlocks));
-        renderAgentSegmentsInternal(context, segments, fallbackContent, fallbackBlocks);
-    }
-
-    private String assistantOriginalMarkdown(JSONArray segments, String fallbackContent, String fallbackBlocks) {
-        StringBuilder markdown = new StringBuilder();
-        if (segments != null && segments.length() > 0) {
-            for (int i = 0; i < segments.length(); i++) {
-                JSONObject segment = segments.optJSONObject(i);
-                if (segment == null) {
-                    continue;
-                }
-                String type = segment.optString("type");
-                if ("text".equals(type)) {
-                    appendCopyMarkdownPart(markdown, segment.optString("text", ""));
-                } else if ("table".equals(type)) {
-                    appendCopyMarkdownPart(markdown, segment.optString("markdown", ""));
-                } else if ("block".equals(type)) {
-                    JSONObject block = segment.optJSONObject("block");
-                    if (block != null) {
-                        appendCopyMarkdownPart(markdown, block.optString("content", ""));
-                    }
-                }
-            }
-        }
-        if (markdown.toString().trim().isEmpty()) {
-            appendCopyMarkdownPart(markdown, fallbackContent);
-        }
-        if (markdown.toString().trim().isEmpty()) {
-            JSONArray blocks = jsonArray(fallbackBlocks);
-            for (int i = 0; i < blocks.length(); i++) {
-                JSONObject block = blocks.optJSONObject(i);
-                if (block != null) {
-                    appendCopyMarkdownPart(markdown, block.optString("content", ""));
-                }
-            }
-        }
-        return markdown.toString().trim();
-    }
-
-    private void appendCopyMarkdownPart(StringBuilder markdown, String part) {
-        if (markdown == null || part == null || part.trim().isEmpty()) {
-            return;
-        }
-        if (markdown.length() > 0) {
-            markdown.append("\n\n");
-        }
-        markdown.append(part.trim());
-    }
-
-    private void renderAgentSegmentsInternal(HistoricalMessageRenderContext context, JSONArray segments, String fallbackContent, String fallbackBlocks) {
-        if (segments == null || segments.length() == 0) {
-            if (fallbackContent != null && !fallbackContent.trim().isEmpty()) {
-                renderHistoricalTextSegment(context, fallbackContent);
-            }
-            renderHistoricalBlocks(context, jsonArray(fallbackBlocks));
-            return;
-        }
-        JSONArray pendingThoughts = new JSONArray();
-        int lastCartStateSegmentIndex = lastCartStateSegmentIndex(segments);
-        for (int i = 0; i < segments.length(); i++) {
-            JSONObject segment = segments.optJSONObject(i);
-            if (segment == null) {
-                continue;
-            }
-            String type = segment.optString("type");
-            if ("thinking".equals(type)) {
-                thinkingViews.collectHistoricalThinkingSegment(pendingThoughts, segment);
-                continue;
-            }
-            pendingThoughts = flushHistoricalThinkingPanel(context, pendingThoughts);
-            if ("text".equals(type)) {
-                String text = segment.optString("text", "");
-                if (!text.trim().isEmpty()) {
-                    renderHistoricalTextSegment(context, text);
-                }
-            } else if ("table".equals(type)) {
-                renderHistoricalTableSegment(context, segment.optString("markdown", ""));
-            } else if ("block".equals(type)) {
-                if (isCartStateBlock(segment.optJSONObject("block")) && i != lastCartStateSegmentIndex) {
-                    continue;
-                }
-                renderHistoricalBlock(context, segment.optJSONObject("block"));
-            } else if ("product_refs".equals(type) || "product_card".equals(type)) {
-                renderHistoricalBlock(context, segment);
-            }
-        }
-        flushHistoricalThinkingPanel(context, pendingThoughts);
-    }
-
-    private JSONArray flushHistoricalThinkingPanel(HistoricalMessageRenderContext context, JSONArray thoughts) {
-        if (context == null || context.parent == null || thoughts == null || thoughts.length() == 0) {
-            return new JSONArray();
-        }
-        return thinkingViews.flushHistoricalThinkingPanel(context.parent, thoughts, chatScroll);
-    }
-
-    private void renderHistoricalTextSegment(HistoricalMessageRenderContext context, String text) {
-        if (text == null || text.trim().isEmpty()) {
-            return;
-        }
-        LinearLayout bubble = ensureHistoricalMessageBubble(context);
-        messageRenderer.renderHistoricalTextSegment(bubble, text);
-    }
-
-    private void renderHistoricalTableSegment(HistoricalMessageRenderContext context, String markdown) {
-        String cleaned = markdown == null ? "" : markdown.trim();
-        if (cleaned.isEmpty()) {
-            return;
-        }
-        LinearLayout bubble = ensureHistoricalMessageBubble(context);
-        messageRenderer.renderHistoricalTableSegment(bubble, cleaned);
-    }
-
-    private void renderHistoricalBlocks(HistoricalMessageRenderContext context, JSONArray blocks) {
-        if (blocks == null) {
-            return;
-        }
-        int lastCartStateIndex = lastCartStateBlockIndex(blocks);
-        for (int i = 0; i < blocks.length(); i++) {
-            JSONObject block = blocks.optJSONObject(i);
-            if (block != null) {
-                if (isCartStateBlock(block) && i != lastCartStateIndex) {
-                    continue;
-                }
-                renderHistoricalBlock(context, block);
-            }
-        }
-    }
-
-    private void renderHistoricalBlock(HistoricalMessageRenderContext context, JSONObject block) {
-        if (context == null || context.parent == null || block == null) {
-            return;
-        }
-        String type = block.optString("type");
-        if ("markdown".equals(type)) {
-            renderHistoricalTextSegment(context, block.optString("content", ""));
-            return;
-        }
-        if ("product_card".equals(type)) {
-            JSONObject product = block.optJSONObject("product");
-            if (product == null) {
-                product = block.optJSONObject("data");
-            }
-            removeDanglingPunctuationFromHistoricalBubble(context.bubble);
-            renderHistoricalProductCard(context, product);
-            return;
-        }
-        if ("product_refs".equals(type)) {
-            JSONArray ids = block.optJSONArray("product_ids");
-            if (ids == null) {
-                ids = block.optJSONArray("ids");
-            }
-            renderHistoricalProductRefs(context, ids);
-            return;
-        }
-        if ("comparison_table".equals(type)) {
-            context.parent.addView(messageRenderer.comparisonCard(block));
-            return;
-        }
-        if ("warning".equals(type)) {
-            context.parent.addView(messageRenderer.warningCard(block.optString("message", block.optString("content", ""))));
-            return;
-        }
-        if ("cart_state".equals(type)) {
-            context.parent.addView(messageRenderer.cartStateCard(block.optJSONObject("cart")));
-            return;
-        }
-        if ("order_summary".equals(type)) {
-            context.parent.addView(messageRenderer.orderSummaryCard(block.optJSONArray("orders")));
-            return;
-        }
-        if ("discount_preview".equals(type)) {
-            context.parent.addView(messageRenderer.discountPreviewCard(block));
-            return;
-        }
-        if ("coupon_list".equals(type)) {
-            context.parent.addView(messageRenderer.couponListCard(block, this::fillInputFromFollowup));
-            return;
-        }
-        if ("review_summary".equals(type)) {
-            context.parent.addView(messageRenderer.reviewSummaryCard(block));
-            return;
-        }
-        if ("after_sales_policy".equals(type)) {
-            context.parent.addView(messageRenderer.afterSalesPolicyCard(block));
-            return;
-        }
-        if ("navigation_action".equals(type)) {
-            context.parent.addView(messageRenderer.navigationActionCard(block));
-        }
-    }
-
-    private void renderHistoricalProductCard(HistoricalMessageRenderContext context, JSONObject product) {
-        if (product == null) {
-            return;
-        }
-        String productId = messageRenderer.productField(product, "productId", "product_id", "id", "");
-        if (!productId.isEmpty()) {
-            if (context.renderedProductIds.contains(productId)) {
-                return;
-            }
-            context.renderedProductIds.add(productId);
-        }
-        ensureHistoricalMessageBubble(context).addView(messageRenderer.productCard(product));
-    }
-
-    private void renderHistoricalProductRefs(HistoricalMessageRenderContext context, JSONArray productIds) {
-        if (productIds == null || productIds.length() == 0) {
-            return;
-        }
-        LinearLayout bubble = ensureHistoricalMessageBubble(context);
-        removeDanglingPunctuationFromHistoricalBubble(bubble);
-        for (int i = 0; i < productIds.length(); i++) {
-            String productId = productIds.optString(i, "").trim();
-            if (productId.isEmpty() || context.renderedProductIds.contains(productId)) {
-                continue;
-            }
-            context.renderedProductIds.add(productId);
-            LinearLayout holder = new LinearLayout(this);
-            holder.setOrientation(LinearLayout.VERTICAL);
-            bubble.addView(holder, new LinearLayout.LayoutParams(-1, -2));
-            JSONObject cached = productDetailCache.get(productId);
-            if (cached != null) {
-                holder.addView(messageRenderer.productCard(cached));
-                continue;
-            }
-            holder.addView(muted("正在加载商品信息..."), new LinearLayout.LayoutParams(-1, dp(32)));
-            new Thread(() -> {
-                try {
-                    JSONObject detail = api.productDetail(productId);
-                    productDetailCache.put(productId, detail);
-                    runOnUiThread(() -> {
-                        if (holder.getParent() != null) {
-                            holder.removeAllViews();
-                            holder.addView(messageRenderer.productCard(detail));
-                        }
-                    });
-                } catch (Exception error) {
-                    runOnUiThread(() -> {
-                        if (holder.getParent() != null) {
-                            holder.removeAllViews();
-                            holder.addView(messageRenderer.warningCard("商品信息加载失败：" + productId));
-                        }
-                    });
-                }
-            }).start();
-        }
-    }
-
-    private LinearLayout ensureHistoricalMessageBubble(HistoricalMessageRenderContext context) {
-        if (context.bubble != null) {
-            return context.bubble;
-        }
-        context.bubble = messageRenderer.embeddedProductBubble();
-        enableCopy(context.bubble, context.copyMarkdown);
-        context.parent.addView(context.bubble);
-        return context.bubble;
+        messageViews.renderItemRefs(productIds, parent, this::removeDanglingPunctuationFromActiveAssistant,
+                this::ensureActiveAssistantMessageBubble);
     }
 
     private LinearLayout ensureActiveAssistantMessageBubble(LinearLayout parent) {
         removeLoadingBubbleIfNeeded();
-        if (activeAssistantMessageBubble != null) {
-            return activeAssistantMessageBubble;
+        if (activeAssistantMessageBubble == null) {
+            activeAssistantMessageBubble = messageViews.createAssistantMessageBubble(
+                    parent, activeAssistant, this::activeAssistantCopyMarkdown);
         }
-        LinearLayout bubble = messageRenderer.embeddedProductBubble();
-        enableCopyProvider(bubble, this::activeAssistantCopyMarkdown);
-        if (activeAssistant != null && activeAssistant.getParent() instanceof LinearLayout) {
-            LinearLayout oldParent = (LinearLayout) activeAssistant.getParent();
-            int index = oldParent.indexOfChild(activeAssistant);
-            oldParent.removeView(activeAssistant);
-            activeAssistant.setBackground(new ColorDrawable(Color.TRANSPARENT));
-            activeAssistant.setPadding(0, 0, 0, dp(6));
-            activeAssistant.setMaxWidth(Integer.MAX_VALUE);
-            bubble.addView(activeAssistant, new LinearLayout.LayoutParams(-1, -2));
-            if (index >= 0) {
-                oldParent.addView(bubble, index);
-            } else {
-                oldParent.addView(bubble);
-            }
-        } else if (parent != null) {
-            parent.addView(bubble);
-        }
-        activeAssistantMessageBubble = bubble;
-        return bubble;
-    }
-
-    private TextView assistantBubbleText(String text) {
-        TextView view = new TextView(this);
-        view.setText(text == null ? "" : text);
-        view.setTextSize(15);
-        view.setLineSpacing(4, 1);
-        view.setPadding(0, 0, 0, dp(6));
-        view.setTextColor(Color.rgb(24, 30, 37));
-        view.setLinksClickable(true);
-        return view;
+        return activeAssistantMessageBubble;
     }
 
     private String activeAssistantCopyMarkdown() {
         return activeAssistantFullMarkdown == null ? "" : activeAssistantFullMarkdown.toString();
-    }
-
-    private void bindFinishedAssistantCopy(String markdown) {
-        if (activeAssistant != null) {
-            enableCopy(activeAssistant, markdown);
-        }
-        if (activeAssistantMessageBubble != null) {
-            enableCopy(activeAssistantMessageBubble, markdown);
-        }
     }
 
     private void navigateRoute(String route) {
@@ -3480,21 +2956,7 @@ public class ChatActivity extends BaseShopActivity {
     }
 
     private void renderFollowups(JSONArray questions, LinearLayout parent) {
-        if (questions == null || questions.length() == 0 || parent == null) {
-            return;
-        }
-        if (!rebuildingStreamHistory && streamController.isStreaming() && activeFollowupsView != null && activeFollowupsView.getParent() == parent) {
-            parent.removeView(activeFollowupsView);
-        }
-        View wrap = messageRenderer.followupsView(questions, this::fillInputFromFollowup);
-        if (wrap == null) {
-            return;
-        }
-        parent.addView(wrap, new LinearLayout.LayoutParams(-1, -2));
-        if (!rebuildingStreamHistory && streamController.isStreaming()) {
-            activeFollowupsView = wrap;
-        }
-        scrollBottom();
+        messageViews.renderFollowups(questions, parent, () -> !rebuildingStreamHistory && streamController.isStreaming());
     }
 
     private void fillInputFromFollowup(String question) {
@@ -3557,64 +3019,6 @@ public class ChatActivity extends BaseShopActivity {
         InputMethodManager manager = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
         if (manager != null) {
             manager.hideSoftInputFromWindow(view.getWindowToken(), 0);
-        }
-    }
-
-    private RenderedMarkdown sanitizeAgentMarkdown(String raw) {
-        String value = raw == null ? "" : raw;
-        JSONArray toolCalls = new JSONArray();
-        JSONArray itemIds = new JSONArray();
-        value = stripTaggedBlock(value, "tool_call", toolCalls);
-        value = stripTaggedBlock(value, "tool_response", toolCalls);
-        value = stripTaggedBlock(value, "think", null);
-        value = extractItemRefs(value, itemIds);
-        return new RenderedMarkdown(value.trim(), toolCalls, itemIds);
-    }
-
-    private String extractItemRefs(String value, JSONArray itemIds) {
-        Pattern pattern = Pattern.compile("\\s*[。\\.，,；;：:、]?\\s*<item>([^<]+)</item>\\s*[。\\.，,；;：:、]?\\s*");
-        Matcher matcher = pattern.matcher(value == null ? "" : value);
-        StringBuffer buffer = new StringBuffer();
-        while (matcher.find()) {
-            String productId = matcher.group(1).trim();
-            if (!productId.isEmpty()) {
-                itemIds.put(productId);
-            }
-            matcher.appendReplacement(buffer, " ");
-        }
-        matcher.appendTail(buffer);
-        return buffer.toString()
-                .replaceAll("[ \\t]+\\n", "\n")
-                .replaceAll("\\n[ \\t]+", "\n")
-                .replaceAll("[ \\t]{2,}", " ");
-    }
-
-    private String stripTaggedBlock(String value, String tag, JSONArray captures) {
-        String open = "<" + tag + ">";
-        String close = "</" + tag + ">";
-        String result = value == null ? "" : value;
-        while (true) {
-            int start = result.indexOf(open);
-            if (start < 0) {
-                return result;
-            }
-            int end = result.indexOf(close, start + open.length());
-            if (end < 0) {
-                return result.substring(0, start);
-            }
-            String body = result.substring(start + open.length(), end).trim();
-            if (captures != null && !body.isEmpty()) {
-                captures.put(body);
-            }
-            result = result.substring(0, start) + result.substring(end + close.length());
-        }
-    }
-
-    private JSONArray jsonArray(String value) {
-        try {
-            return value == null || value.isEmpty() ? new JSONArray() : new JSONArray(value);
-        } catch (Exception ignored) {
-            return new JSONArray();
         }
     }
 
@@ -3685,96 +3089,15 @@ public class ChatActivity extends BaseShopActivity {
     }
 
     private TextView addBubble(String text, boolean right) {
-        return addBubbleTo(text, right, chatList);
-    }
-
-    private TextView addBubbleTo(String text, boolean right, LinearLayout parent) {
-        if (!right && containsMarkdownTable(text)) {
-            return addMarkdownPartsBubbleTo(text, parent);
-        }
-        TextView bubble = new TextView(this);
-        if (right) {
-            bubble.setText(text);
-        } else {
-            MarkdownRenderer.setMarkdown(bubble, sanitizeAgentMarkdown(text).visibleMarkdown);
-        }
-        bubble.setTextSize(15);
-        bubble.setLineSpacing(4, 1);
-        bubble.setPadding(dp(12), dp(9), dp(12), dp(9));
-        bubble.setTextColor(right ? Color.WHITE : Color.rgb(24, 30, 37));
-        bubble.setBackground(rounded(right ? Color.rgb(20, 20, 20) : Color.WHITE, dp(16)));
-        bubble.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.74f));
-        bubble.setLinksClickable(true);
-        enableCopy(bubble, text);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.gravity = right ? Gravity.RIGHT : Gravity.LEFT;
-        params.setMargins(0, dp(6), 0, dp(6));
-        parent.addView(bubble, params);
-        scrollBottom();
-        return bubble;
-    }
-
-    private TextView addMarkdownPartsBubbleTo(String text, LinearLayout parent) {
-        TextView firstText = markdownRenderer.addPartsBubbleTo(text, parent);
-        scrollBottom();
-        return firstText;
-    }
-
-    private void addMarkdownTableToBubble(LinearLayout bubble, String markdown) {
-        markdownRenderer.addTableToBubble(bubble, markdown);
-    }
-
-    private void addMarkdownPartsToBubble(LinearLayout bubble, String markdown) {
-        markdownRenderer.addPartsToBubble(bubble, markdown);
-    }
-
-    private TextView markdownTextView(String markdown) {
-        return markdownRenderer.markdownTextView(markdown);
-    }
-
-    private List<ChatMarkdownRenderer.Part> splitMarkdownParts(String markdown) {
-        return markdownRenderer.splitParts(markdown);
-    }
-
-    private interface CopyTextProvider {
-        String copyText();
-    }
-
-    private boolean containsMarkdownTable(String text) {
-        return markdownRenderer.containsTable(text);
-    }
-
-    private int findMarkdownTableStart(String markdown) {
-        return markdownRenderer.findTableStart(markdown);
+        return messageViews.addBubbleTo(text, right, chatList);
     }
 
     private void enableCopy(View view, String text) {
-        enableCopyProvider(view, () -> text == null ? "" : text);
-    }
-
-    private void enableCopyProvider(View view, CopyTextProvider provider) {
-        if (view == null) {
-            return;
-        }
-        view.setOnLongClickListener(v -> {
-            copyToClipboard(provider == null ? "" : provider.copyText());
-            return true;
-        });
-    }
-
-    private void copyToClipboard(String text) {
-        ClipboardManager manager = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-        if (manager != null) {
-            manager.setPrimaryClip(ClipData.newPlainText("聊天内容", text == null ? "" : text));
-            toastLine("已复制");
-        }
+        messageViews.enableCopy(view, text);
     }
 
     private void addChatSystemLine(String text) {
-        TextView view = muted(text);
-        view.setGravity(Gravity.CENTER);
-        chatList.addView(view, new LinearLayout.LayoutParams(-1, -2));
-        scrollBottom();
+        messageViews.addChatSystemLine(text, chatList);
     }
 
     private void toastLine(String text) {
@@ -3855,7 +3178,8 @@ public class ChatActivity extends BaseShopActivity {
             if ("system".equals(message.role)) {
                 addChatSystemLine(message.content);
             } else if ("assistant".equals(message.role)) {
-                renderAgentSegments(jsonArray(message.segmentsJson), message.content, message.blocksJson, chatList);
+                messageViews.renderAgentSegments(jsonArray(message.segmentsJson), message.content, message.blocksJson,
+                        chatList, chatScroll);
                 renderFollowups(jsonArray(message.followupsJson), chatList);
             } else {
                 addUserMessageBubble(message.content, jsonArray(message.attachmentsJson));
@@ -4545,30 +3869,6 @@ public class ChatActivity extends BaseShopActivity {
     private static class SpaceView extends View {
         SpaceView(Activity activity) {
             super(activity);
-        }
-    }
-
-    private static class HistoricalMessageRenderContext {
-        final LinearLayout parent;
-        final String copyMarkdown;
-        final Set<String> renderedProductIds = new HashSet<>();
-        LinearLayout bubble;
-
-        HistoricalMessageRenderContext(LinearLayout parent, String copyMarkdown) {
-            this.parent = parent;
-            this.copyMarkdown = copyMarkdown == null ? "" : copyMarkdown;
-        }
-    }
-
-    private static class RenderedMarkdown {
-        final String visibleMarkdown;
-        final JSONArray toolCalls;
-        final JSONArray itemIds;
-
-        RenderedMarkdown(String visibleMarkdown, JSONArray toolCalls, JSONArray itemIds) {
-            this.visibleMarkdown = visibleMarkdown == null ? "" : visibleMarkdown;
-            this.toolCalls = toolCalls == null ? new JSONArray() : toolCalls;
-            this.itemIds = itemIds == null ? new JSONArray() : itemIds;
         }
     }
 }
