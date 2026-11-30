@@ -39,8 +39,14 @@ func Apply(plan *rag.RetrievalPlan, values map[string]string) {
 	if value, ok := parseInt(values["retrieval.keyword.top_n"]); ok && value > 0 {
 		plan.Recall.Keyword.TopN = value
 	}
+	if enabled, e := strconv.ParseBool(strings.TrimSpace(values["retrieval.keyword.enabled"])); e == nil {
+		plan.Recall.Keyword.Enabled = enabled
+	}
 	if value, ok := parseInt(values["retrieval.vector.top_n"]); ok && value > 0 {
 		plan.Recall.Vector.TopN = value
+	}
+	if enabled, e := strconv.ParseBool(strings.TrimSpace(values["retrieval.vector.enabled"])); e == nil {
+		plan.Recall.Vector.Enabled = enabled
 	}
 	terms := rag.QueryTerms(plan.Query)
 	plan.Rerank.Terms.GenericTerms = configTerms(values["retrieval.rerank.generic_terms"])

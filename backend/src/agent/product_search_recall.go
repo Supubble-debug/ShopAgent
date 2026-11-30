@@ -53,7 +53,12 @@ func (r *Runtime) recallProductSearch(ctx context.Context, query string) ([]doma
 		configValues = r.configs.GetMap(ctx)
 	}
 	initialVectorLimit := intFromMap(configValues, "retrieval.product.initial_vector_limit", 80)
+	keywordEnabled := boolFromMap(configValues, "retrieval.keyword.enabled", true)
+	vectorEnabled := boolFromMap(configValues, "retrieval.vector.enabled", true)
 	deps := r.storeDependencies()
+	if reader := deps.searchChannels; reader != nil {
+		return reader.SearchProductsWithChannels(ctx, query, keywordEnabled, vectorEnabled, initialVectorLimit)
+	}
 	if reader := deps.checkedSearch; reader != nil {
 		return reader.SearchProductsChecked(ctx, query, initialVectorLimit)
 	}

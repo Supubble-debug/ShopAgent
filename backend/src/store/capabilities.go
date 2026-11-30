@@ -12,6 +12,11 @@ type ProductSearchCheckedReader interface {
 	SearchProductsChecked(ctx context.Context, query string, vectorLimit int) ([]domain.ProductCard, error)
 }
 
+// ProductSearchChannelsReader runs only the requested recall channels.
+type ProductSearchChannelsReader interface {
+	SearchProductsWithChannels(ctx context.Context, query string, keywordEnabled bool, vectorEnabled bool, vectorLimit int) ([]domain.ProductCard, error)
+}
+
 type ProductCategoryTreeReader interface {
 	ProductCategoryTreeForRelevance(ctx context.Context) []domain.Category
 }
@@ -59,14 +64,15 @@ type StructuredMemoryStore interface {
 }
 
 var (
-	_ ProductSearchCheckedReader = (*MySQLStore)(nil)
-	_ ProductCategoryTreeReader  = (*MySQLStore)(nil)
-	_ ProductInventoryReader     = (*MySQLStore)(nil)
-	_ ProductPresenceReader      = (*MySQLStore)(nil)
-	_ ProductBrandLabelReader    = (*MySQLStore)(nil)
-	_ ProductRerankDetailReader  = (*MySQLStore)(nil)
-	_ ProductUserSourceReader    = (*MySQLStore)(nil)
-	_ RunExecutionGuard          = (*MySQLStore)(nil)
-	_ RunExecutionDeadlineReader = (*MySQLStore)(nil)
-	_ StructuredMemoryStore      = (*MySQLStore)(nil)
+	_ ProductSearchCheckedReader  = (*MySQLStore)(nil)
+	_ ProductSearchChannelsReader = (*MySQLStore)(nil)
+	_ ProductCategoryTreeReader   = (*MySQLStore)(nil)
+	_ ProductInventoryReader      = (*MySQLStore)(nil)
+	_ ProductPresenceReader       = (*MySQLStore)(nil)
+	_ ProductBrandLabelReader     = (*MySQLStore)(nil)
+	_ ProductRerankDetailReader   = (*MySQLStore)(nil)
+	_ ProductUserSourceReader     = (*MySQLStore)(nil)
+	_ RunExecutionGuard           = (*MySQLStore)(nil)
+	_ RunExecutionDeadlineReader  = (*MySQLStore)(nil)
+	_ StructuredMemoryStore       = (*MySQLStore)(nil)
 )

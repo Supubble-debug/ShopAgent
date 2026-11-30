@@ -9,6 +9,7 @@ type runtimeStoreDeps struct {
 	catalog            store.ProductCatalogReader
 	runs               store.SessionRunStore
 	checkedSearch      store.ProductSearchCheckedReader
+	searchChannels     store.ProductSearchChannelsReader
 	categoryTree       store.ProductCategoryTreeReader
 	inventory          store.ProductInventoryReader
 	presence           store.ProductPresenceReader
@@ -23,6 +24,7 @@ type runtimeStoreDeps struct {
 func bindRuntimeStoreDeps(s store.Store) *runtimeStoreDeps {
 	deps := &runtimeStoreDeps{catalog: s, runs: s}
 	deps.checkedSearch, _ = s.(store.ProductSearchCheckedReader)
+	deps.searchChannels, _ = s.(store.ProductSearchChannelsReader)
 	deps.categoryTree, _ = s.(store.ProductCategoryTreeReader)
 	deps.inventory, _ = s.(store.ProductInventoryReader)
 	deps.presence, _ = s.(store.ProductPresenceReader)

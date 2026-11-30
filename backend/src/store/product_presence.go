@@ -171,34 +171,56 @@ func (s *MySQLStore) ProductBrandLabels(ctx context.Context, values []string) ([
 	return labels, nil
 }
 func (s *MySQLStore) SearchProductsChecked(ctx context.Context, query string, vectorLimit int) ([]domain.ProductCard, error) {
-	sql, args := productListQuery(query, "")
-	rows, err := s.db.QueryContext(ctx, sql+` ORDER BY p.sort_order,p.product_id`, args...)
-	if err != nil {
-		return nil, errors.New("product_query_failed")
+	return s.SearchProductsWithChannels(ctx, query, true, vectorLimit >= 0, vectorLimit)
+}
+
+// SearchProductsWithChannels keeps the original lexical and vector behavior
+// while letting callers skip either channel for offline ablation evaluation.
+func (s *MySQLStore) SearchProductsWithChannels(ctx context.Context, query string, keywordEnabled bool, vectorEnabled bool, vectorLimit int) ([]domain.ProductCard, error) {
+	if !keywordEnabled && !vectorEnabled {
+		return nil, nil
 	}
 	items := []domain.ProductCard{}
-	for rows.Next() {
-		p, e := scanProductCard(rows)
-		if e != nil {
-			rows.Close()
+	if keywordEnabled {
+		sql, args := productListQuery(query, "")
+		rows, err := s.db.QueryContext(ctx, sql+` ORDER BY p.sort_order,p.product_id`, args...)
+		if err != nil {
 			return nil, errors.New("product_query_failed")
 		}
-		items = append(items, p)
+		for rows.Next() {
+			p, e := scanProductCard(rows)
+			if e != nil {
+				rows.Close()
+				return nil, errors.New("product_query_failed")
+			}
+			items = append(items, p)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, errors.New("product_query_failed")
+		}
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, errors.New("product_query_failed")
-	}
-	if vectorLimit <= 0 {
-		vectorLimit = 40
-	}
-	if s.vector != nil && s.vector.Enabled() {
+	if vectorEnabled && vectorLimit >= 0 && s.vector != nil && s.vector.Enabled() {
+		if vectorLimit <= 0 {
+			vectorLimit = 40
+		}
 		hits, e := s.vector.SearchProducts(ctx, query, vectorLimit)
 		if e != nil {
+			if !keywordEnabled {
+				return nil, errors.New("product_vector_query_failed")
+			}
 			return rankProductSearchResults(query, items), errors.New("product_vector_query_failed")
 		}
+		if !keywordEnabled {
+			// Pure vector recall keeps the Milvus similarity order; applying the
+			// lexical ranker here would leak keyword matching into this channel.
+			return s.productCardsByIDs(ctx, hitIDs(hits)), nil
+		}
 		items = mergeProductCards(items, s.productCardsByIDs(ctx, hitIDs(hits)))
+	}
+	if !keywordEnabled {
+		return items, nil
 	}
 	return rankProductSearchResults(query, items), nil
 }
