@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -174,13 +175,15 @@ func (s *MySQLStore) SearchProductsChecked(ctx context.Context, query string, ve
 	return s.SearchProductsWithChannels(ctx, query, true, vectorLimit >= 0, vectorLimit)
 }
 
-// SearchProductsWithChannels keeps the original lexical and vector behavior
-// while letting callers skip either channel for offline ablation evaluation.
+// SearchProductsWithChannels runs lexical and vector recall as two independent
+// channels. Lexical results keep their own ranker; vector results keep Milvus
+// similarity order. Both channels are fused with reciprocal rank fusion.
 func (s *MySQLStore) SearchProductsWithChannels(ctx context.Context, query string, keywordEnabled bool, vectorEnabled bool, vectorLimit int) ([]domain.ProductCard, error) {
 	if !keywordEnabled && !vectorEnabled {
 		return nil, nil
 	}
-	items := []domain.ProductCard{}
+
+	lexicalItems := []domain.ProductCard{}
 	if keywordEnabled {
 		sql, args := productListQuery(query, "")
 		rows, err := s.db.QueryContext(ctx, sql+` ORDER BY p.sort_order,p.product_id`, args...)
@@ -193,14 +196,17 @@ func (s *MySQLStore) SearchProductsWithChannels(ctx context.Context, query strin
 				rows.Close()
 				return nil, errors.New("product_query_failed")
 			}
-			items = append(items, p)
+			lexicalItems = append(lexicalItems, p)
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
 			return nil, errors.New("product_query_failed")
 		}
+		lexicalItems = rankProductSearchResults(query, lexicalItems)
 	}
+
+	vectorItems := []domain.ProductCard{}
 	if vectorEnabled && vectorLimit >= 0 && s.vector != nil && s.vector.Enabled() {
 		if vectorLimit <= 0 {
 			vectorLimit = 40
@@ -210,17 +216,101 @@ func (s *MySQLStore) SearchProductsWithChannels(ctx context.Context, query strin
 			if !keywordEnabled {
 				return nil, errors.New("product_vector_query_failed")
 			}
-			return rankProductSearchResults(query, items), errors.New("product_vector_query_failed")
+			return lexicalItems, errors.New("product_vector_query_failed")
 		}
-		if !keywordEnabled {
-			// Pure vector recall keeps the Milvus similarity order; applying the
-			// lexical ranker here would leak keyword matching into this channel.
-			return s.productCardsByIDs(ctx, hitIDs(hits)), nil
+		// The vector channel is never sent through the lexical ranker.
+		vectorItems = s.productCardsByIDs(ctx, hitIDs(hits))
+	}
+
+	if !keywordEnabled || len(lexicalItems) == 0 {
+		return vectorItems, nil
+	}
+	if len(vectorItems) == 0 {
+		return lexicalItems, nil
+	}
+	return fuseProductCardsRRF(lexicalItems, vectorItems, 60), nil
+}
+
+// fuseProductCardsRRF fuses two independently ordered recall lists with
+// reciprocal rank fusion (k=60 by default). Duplicate IDs inside one list only
+// count their first occurrence. Ties prefer the vector channel, then the
+// lexical channel, then ProductID ascending for deterministic output.
+func fuseProductCardsRRF(lexicalItems, vectorItems []domain.ProductCard, k int) []domain.ProductCard {
+	if k <= 0 {
+		k = 60
+	}
+
+	scores := make(map[string]float64, len(lexicalItems)+len(vectorItems))
+	cards := make(map[string]domain.ProductCard, len(lexicalItems)+len(vectorItems))
+	lexicalRank := make(map[string]int, len(lexicalItems))
+	vectorRank := make(map[string]int, len(vectorItems))
+
+	for index, item := range lexicalItems {
+		id := strings.TrimSpace(item.ProductID)
+		if id == "" {
+			continue
 		}
-		items = mergeProductCards(items, s.productCardsByIDs(ctx, hitIDs(hits)))
+		if _, seen := lexicalRank[id]; seen {
+			continue
+		}
+		rank := index + 1
+		lexicalRank[id] = rank
+		scores[id] += 1.0 / float64(k+rank)
+		if _, exists := cards[id]; !exists {
+			cards[id] = item
+		}
 	}
-	if !keywordEnabled {
-		return items, nil
+	for index, item := range vectorItems {
+		id := strings.TrimSpace(item.ProductID)
+		if id == "" {
+			continue
+		}
+		if _, seen := vectorRank[id]; seen {
+			continue
+		}
+		rank := index + 1
+		vectorRank[id] = rank
+		scores[id] += 1.0 / float64(k+rank)
+		if _, exists := cards[id]; !exists {
+			cards[id] = item
+		}
 	}
-	return rankProductSearchResults(query, items), nil
+
+	type fusedProduct struct {
+		id    string
+		item  domain.ProductCard
+		score float64
+	}
+	fused := make([]fusedProduct, 0, len(cards))
+	for id, card := range cards {
+		fused = append(fused, fusedProduct{id: id, item: card, score: scores[id]})
+	}
+	sort.Slice(fused, func(i, j int) bool {
+		if fused[i].score != fused[j].score {
+			return fused[i].score > fused[j].score
+		}
+		aVectorRank, aInVector := vectorRank[fused[i].id]
+		bVectorRank, bInVector := vectorRank[fused[j].id]
+		if aInVector != bInVector {
+			return aInVector
+		}
+		if aInVector && aVectorRank != bVectorRank {
+			return aVectorRank < bVectorRank
+		}
+		aLexicalRank, aInLexical := lexicalRank[fused[i].id]
+		bLexicalRank, bInLexical := lexicalRank[fused[j].id]
+		if aInLexical != bInLexical {
+			return aInLexical
+		}
+		if aInLexical && aLexicalRank != bLexicalRank {
+			return aLexicalRank < bLexicalRank
+		}
+		return fused[i].id < fused[j].id
+	})
+
+	out := make([]domain.ProductCard, 0, len(fused))
+	for _, entry := range fused {
+		out = append(out, entry.item)
+	}
+	return out
 }
