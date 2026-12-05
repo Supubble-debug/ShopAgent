@@ -526,57 +526,65 @@ public class ApiClient {
     }
 
     public StreamCall streamMessage(String sessionId, String clientMessageId, String content, JSONArray attachments, SseCallback callback) {
-        StreamCall call = new StreamCall();
-        if (sessionId == null || sessionId.trim().isEmpty()) {
-            call.canceled = true;
-            if (callback != null) {
-                callback.onError(new IOException("会话 ID 为空，无法发送消息"));
-            }
+        try {
+            JSONObject body = messageBody(clientMessageId, content, attachments);
+            return streamAgent("/agent/sessions/" + sessionId + "/messages:stream", body, callback);
+        } catch (Exception error) {
+            StreamCall call = new StreamCall();
+            callback.onError(error);
             return call;
         }
+    }
+
+    private JSONObject messageBody(String clientMessageId, String content, JSONArray attachments) throws Exception {
+        if (clientMessageId == null || clientMessageId.trim().isEmpty()) throw new IllegalArgumentException("缺少持久化消息编号，已停止发送");
+        JSONObject body = new JSONObject();
+        body.put("client_message_id", clientMessageId);
+        body.put("content", content);
+        body.put("attachments", attachments == null ? new JSONArray() : attachments);
+        return body;
+    }
+
+    public JSONObject cancelAgentMessage(String sessionId, String clientMessageId, String content, JSONArray attachments) throws Exception {
+        return post("/agent/sessions/" + sessionId + "/messages:cancel", messageBody(clientMessageId, content, attachments));
+    }
+
+    public StreamCall subscribeAgentRun(String runId, long afterSeq, SseCallback callback) {
+        return streamAgent("/agent/runs/" + runId + "/events?after_seq=" + afterSeq, null, callback);
+    }
+
+    private StreamCall streamAgent(String path, JSONObject body, SseCallback callback) {
+        StreamCall call = new StreamCall();
         Thread thread = new Thread(() -> {
             HttpURLConnection conn = null;
             try {
-                JSONObject body = new JSONObject();
-                body.put("client_message_id", clientMessageId == null || clientMessageId.trim().isEmpty() ? "android_" + System.currentTimeMillis() : clientMessageId);
-                body.put("content", content);
-                body.put("attachments", attachments == null ? new JSONArray() : attachments);
-                conn = open("/agent/sessions/" + sessionId + "/messages:stream", "POST");
+                conn = open(path, body == null ? "GET" : "POST");
                 call.connection = conn;
+                if (call.canceled) return;
                 conn.setRequestProperty("Accept", "text/event-stream");
-                writeBody(conn, body);
-
+                if (body != null) writeBody(conn, body);
                 int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) {
-                    if (!call.canceled) {
-                        callback.onError(apiException(code, readText(conn.getErrorStream())));
-                    }
-                    return;
-                }
-                BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
-                String line;
-                while (!call.canceled && (line = reader.readLine()) != null) {
-                    if (!line.startsWith("data:")) {
-                        continue;
-                    }
-                    String data = line.substring(5).trim();
-                    if (data.isEmpty()) {
-                        continue;
-                    }
-                    try {
-                        callback.onEvent(new JSONObject(data));
-                    } catch (Exception parseError) {
-                        throw new IOException("流式响应解析失败", parseError);
+                if (code < 200 || code >= 300) throw apiException(code, readText(conn.getErrorStream()));
+                boolean ended = false;
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while (!call.canceled && (line = reader.readLine()) != null) {
+                        // SSE comments (including heartbeat) are transport activity only.
+                        if (!line.startsWith("data:")) continue;
+                        String data = line.substring(5).trim();
+                        if (data.isEmpty()) continue;
+                        JSONObject event = new JSONObject(data);
+                        String type = event.optString("type");
+                        String status = event.optString("run_status");
+                        if ("message_end".equals(type) || ("snapshot".equals(type) && !"running".equals(status))) ended = true;
+                        callback.onEvent(event);
                     }
                 }
+                if (!call.canceled && !ended) throw new IOException("回复连接中断，正在恢复原执行");
             } catch (Exception error) {
-                if (!call.canceled) {
-                    callback.onError(withReadableMessage(error, "流式连接中断"));
-                }
+                if (!call.canceled) callback.onError(withReadableMessage(error, "流式连接中断"));
             } finally {
-                if (conn != null) {
-                    conn.disconnect();
-                }
+                if (conn != null) conn.disconnect();
             }
         });
         call.thread = thread;

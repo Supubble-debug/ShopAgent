@@ -1,4 +1,6 @@
-import { useMemo, useState } from 'react';
+import { KnowledgeDocumentView } from '../../components/KnowledgeDocumentView';
+import { getKnowledgeDocument, type KnowledgeDocument } from '../../api/merchant';
+import { useMemo, useState, useEffect, useRef } from 'react';
 import {
   AppConfig,
   DocumentItem,
@@ -480,6 +482,10 @@ function KnowledgeSection({
     metadata: '{\n  "platform": "external_web",\n  "category": ""\n}',
     forceReindex: false
   });
+  const [viewDocument,setViewDocument]=useState<KnowledgeDocument>();
+  const detailPanel=useRef<HTMLElement>(null);
+  useEffect(()=>{if(viewDocument)detailPanel.current?.scrollIntoView({behavior:"smooth",block:"start"});},[viewDocument]);
+  async function openDocument(id:string){try {setViewDocument(await getKnowledgeDocument(token,id,true));}catch(e){notice.showError(e instanceof Error?e.message:'读取资料失败');}}
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<UnstructuredIngestionResult>();
   const notice = useNotice();
@@ -612,6 +618,7 @@ function KnowledgeSection({
         ) : null}
       </section>
 
+      {viewDocument && <section className="panel" ref={detailPanel}><KnowledgeDocumentView document={viewDocument} onClose={()=>setViewDocument(undefined)}/></section>}
       <section className="panel">
         <PanelHeader
           title="文档"
@@ -637,7 +644,7 @@ function KnowledgeSection({
             <tbody>
               {documents.items.map((document) => (
                 <tr key={document.documentId}>
-                  <td>{document.title}</td>
+                  <td><button className="button button--ghost" onClick={()=>void openDocument(document.documentId)}>{document.title}</button></td>
                   <td>{document.docType}</td>
                   <td>{document.status}</td>
                   <td>{document.chunkCount}</td>

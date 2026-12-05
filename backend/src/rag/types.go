@@ -11,13 +11,25 @@ const (
 	DefaultSnippetRunes  = 160
 )
 
+type CoveragePlan struct {
+	LegacyCompat  bool // Explicit opt-in only after historical relation-state review.
+	MaxQueries    int
+	MaxCandidates int
+	MaxBodyChars  int
+	TimeoutMS     int
+}
 type RetrievalPlan struct {
-	Query    string
-	Filters  RetrievalFilters
-	Recall   RecallPlan
-	Rerank   RerankPlan
-	Compress CompressPlan
-	Trace    RetrievalTraceContext
+	Coverage         CoveragePlan
+	DocumentTitle    string
+	DocumentID       string
+	ProductID        string // Optional explicit scope; unbound documents are excluded when set.
+	EvidenceMaxChars int    // Unicode characters across knowledge evidence in one agent run; not tokens.
+	Query            string
+	Filters          RetrievalFilters
+	Recall           RecallPlan
+	Rerank           RerankPlan
+	Compress         CompressPlan
+	Trace            RetrievalTraceContext
 }
 
 type RetrievalFilters struct {
@@ -87,16 +99,21 @@ type ChunkDraft struct {
 }
 
 type Candidate struct {
-	ChunkID string
-	Title   string
-	Snippet string
-	Source  string
-	Score   float64
+	Content       string
+	ContentOrigin string
+	DocumentID    string
+	ChunkIndex    int
+	ChunkID       string
+	Title         string
+	Snippet       string
+	Source        string
+	Score         float64
 }
 
 func DefaultRetrievalPlan(query string) RetrievalPlan {
 	return RetrievalPlan{
-		Query: query,
+		Query:            query,
+		EvidenceMaxChars: 12000,
 		Recall: RecallPlan{
 			Vector: VectorRecallPlan{
 				Enabled: true,
@@ -140,6 +157,21 @@ func DefaultWeights() map[string]float64 {
 }
 
 func NormalizePlan(plan RetrievalPlan) RetrievalPlan {
+	if plan.Coverage.MaxQueries <= 0 || plan.Coverage.MaxQueries > 6 {
+		plan.Coverage.MaxQueries = 6
+	}
+	if plan.Coverage.MaxCandidates <= 0 || plan.Coverage.MaxCandidates > 60 {
+		plan.Coverage.MaxCandidates = 40
+	}
+	if plan.Coverage.MaxBodyChars <= 0 || plan.Coverage.MaxBodyChars > 48000 {
+		plan.Coverage.MaxBodyChars = 24000
+	}
+	if plan.Coverage.TimeoutMS <= 0 || plan.Coverage.TimeoutMS > 5000 {
+		plan.Coverage.TimeoutMS = 2500
+	}
+	if plan.EvidenceMaxChars <= 0 {
+		plan.EvidenceMaxChars = 12000
+	}
 	if plan.Rerank.TopK <= 0 {
 		plan.Rerank.TopK = DefaultTopK
 	}

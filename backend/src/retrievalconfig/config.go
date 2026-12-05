@@ -8,6 +8,17 @@ import (
 )
 
 func Apply(plan *rag.RetrievalPlan, values map[string]string) {
+	if enabled, e := strconv.ParseBool(strings.TrimSpace(values["retrieval.coverage.legacy_compat_enabled"])); e == nil {
+		plan.Coverage.LegacyCompat = enabled
+	}
+	for key, target := range map[string]*int{"max_queries": &plan.Coverage.MaxQueries, "max_candidates": &plan.Coverage.MaxCandidates, "max_body_chars": &plan.Coverage.MaxBodyChars, "timeout_ms": &plan.Coverage.TimeoutMS} {
+		if v, ok := parseInt(values["retrieval.coverage."+key]); ok && v > 0 {
+			*target = v
+		}
+	}
+	if value, ok := parseInt(values["retrieval.evidence.max_chars"]); ok && value > 0 {
+		plan.EvidenceMaxChars = value
+	}
 	if plan.Rerank.Weights == nil {
 		plan.Rerank.Weights = rag.DefaultWeights()
 	}
@@ -28,8 +39,14 @@ func Apply(plan *rag.RetrievalPlan, values map[string]string) {
 	if value, ok := parseInt(values["retrieval.keyword.top_n"]); ok && value > 0 {
 		plan.Recall.Keyword.TopN = value
 	}
+	if enabled, e := strconv.ParseBool(strings.TrimSpace(values["retrieval.keyword.enabled"])); e == nil {
+		plan.Recall.Keyword.Enabled = enabled
+	}
 	if value, ok := parseInt(values["retrieval.vector.top_n"]); ok && value > 0 {
 		plan.Recall.Vector.TopN = value
+	}
+	if enabled, e := strconv.ParseBool(strings.TrimSpace(values["retrieval.vector.enabled"])); e == nil {
+		plan.Recall.Vector.Enabled = enabled
 	}
 	terms := rag.QueryTerms(plan.Query)
 	plan.Rerank.Terms.GenericTerms = configTerms(values["retrieval.rerank.generic_terms"])

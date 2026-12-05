@@ -120,7 +120,7 @@ func TestNormalizeNonGuideIntentDoesNotInferFromQueryText(t *testing.T) {
 相关会话记忆：
 - 用户上一轮询问化妆品推荐。
 
-相关历史商品（后续如需加购或引用商品，优先使用这里的 item_id/product_id）：
+相关历史商品（用于理解指代；加购以可信商品来源为准）：
 - 来自第1轮的第5个商品 item_id=p_beauty_009 sku_id=s_p_beauty_009_1 name=珀莱雅双抗精华 price=210.00
 
 记忆使用规则：只把相关会话记忆作为指代消解和上下文补充。`
@@ -137,7 +137,7 @@ func TestCurrentActionQueryIgnoresMemoryActionText(t *testing.T) {
 相关会话记忆：
 - 用户上一轮已将第一件和第二件商品加入购物车。
 
-相关历史商品（后续如需加购或引用商品，优先使用这里的 item_id/product_id）：
+相关历史商品（用于理解指代；加购以可信商品来源为准）：
 - 来自第1轮的第1个商品 item_id=p_dummyjson_002 sku_id=s_p_dummyjson_002_1 name=Glamour Beauty 带镜眼影盘 price=143.93
 - 来自第1轮的第2个商品 item_id=p_dummyjson_001 sku_id=s_p_dummyjson_001_1 name=Essence 卷翘浓密睫毛膏 Lash Princess price=71.93
 
@@ -146,12 +146,6 @@ func TestCurrentActionQueryIgnoresMemoryActionText(t *testing.T) {
 	actionQuery := currentActionQuery(effectiveQuery)
 	if actionQuery != "请你结算这两件商品" {
 		t.Fatalf("currentActionQuery = %q", actionQuery)
-	}
-	if !looksCheckout(actionQuery) {
-		t.Fatalf("current action query should trigger checkout")
-	}
-	if looksCartAdd(actionQuery) {
-		t.Fatalf("current action query should not trigger cart add")
 	}
 }
 

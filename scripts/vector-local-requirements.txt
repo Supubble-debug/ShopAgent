@@ -1,0 +1,16 @@
+# Tested on this Apple Silicon Mac with Python 3.9; no model weights installed.
+# setuptools is pinned separately in vector-local.sh for pkg_resources support.
+grpcio==1.80.1
+milvus-lite==2.5.1
+numpy==2.0.2
+pandas==2.3.3
+protobuf==6.33.6
+pymilvus==2.5.16
+python-dateutil==3.0.0
+python-dotenv==1.2.1
+pytz==2026.6
+six==1.17.0
+tqdm==4.70.1
+typing_extensions==4.16.0
+tzdata==2026.6
+ujson==5.11.0

@@ -47,6 +47,7 @@ public class CheckoutActivity extends BaseShopActivity {
         new Thread(() -> {
             try {
                 JSONObject preview = api().discountPreview();
+                if ("unavailable".equals(preview.optString("status"))) throw new IllegalStateException("优惠暂时无法查询");
                 runOnUiThread(() -> {
                     discountPreview = preview;
                     renderCheckoutPage();
@@ -179,7 +180,7 @@ public class CheckoutActivity extends BaseShopActivity {
         amountPanel.addView(ShopUi.strong(this, "金额明细"));
         amountPanel.addView(ShopUi.muted(this, "商品总额：¥" + (summary == null ? "0" : summary.optString("totalAmount", "0"))));
         if (discountPreview == null) {
-            amountPanel.addView(ShopUi.muted(this, "优惠金额：¥0"));
+            amountPanel.addView(ShopUi.muted(this, "优惠暂未确认，实际优惠与应付以提交订单结果为准"));
             amountPanel.addView(ShopUi.priceStrong(this, "应付：¥" + cartPayAmount(summary)));
         } else {
             amountPanel.addView(ShopUi.muted(this, "优惠金额：¥" + discountPreview.optString("discount_amount", discountPreview.optString("discountAmount", "0"))));

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/LYP-leo/xzxg-shop/backend/src/rag"
 	"github.com/LYP-leo/xzxg-shop/backend/src/store"
 	_ "github.com/go-sql-driver/mysql"
 )
@@ -290,6 +291,7 @@ func upsertSKU(ctx context.Context, tx *sql.Tx, product datasetProduct, sku data
 }
 
 type documentRow struct {
+	ProductID  string
 	DocumentID string
 	Title      string
 	DocType    string
@@ -298,10 +300,13 @@ type documentRow struct {
 }
 
 type chunkRow struct {
-	ChunkID string
-	Title   string
-	Snippet string
-	Source  string
+	Content    string
+	DocumentID string
+	ChunkIndex int
+	ChunkID    string
+	Title      string
+	Snippet    string
+	Source     string
 }
 
 func buildKnowledge(product datasetProduct) ([]documentRow, []chunkRow) {
@@ -310,7 +315,7 @@ func buildKnowledge(product datasetProduct) ([]documentRow, []chunkRow) {
 		Title:      product.Title + " 商品说明",
 		DocType:    "product_detail",
 		Content:    product.RAGKnowledge.MarketingDescription,
-		ChunkCount: 1 + len(product.RAGKnowledge.OfficialFAQ),
+		ChunkCount: 1,
 	}}
 	chunks := []chunkRow{{
 		ChunkID: product.ProductID + "_ck_marketing",
@@ -341,26 +346,64 @@ func buildKnowledge(product datasetProduct) ([]documentRow, []chunkRow) {
 			Source:  product.ProductID,
 		})
 	}
+	for i := range chunks {
+		chunk := &chunks[i]
+		chunk.Content = chunk.Snippet
+		chunk.Snippet = rag.Snippet(chunk.Content, rag.DefaultSnippetRunes)
+		switch {
+		case chunk.ChunkID == product.ProductID+"_ck_marketing":
+			chunk.DocumentID = product.ProductID + "_doc_marketing"
+		case strings.HasPrefix(chunk.ChunkID, product.ProductID+"_ck_faq_"):
+			chunk.DocumentID = strings.Replace(chunk.ChunkID, "_ck_faq_", "_doc_faq_", 1)
+		default:
+			chunk.DocumentID = strings.Replace(chunk.ChunkID, "_ck_review_", "_doc_review_", 1)
+			documents = append(documents, documentRow{DocumentID: chunk.DocumentID, Title: chunk.Title, DocType: "review", Content: chunk.Content, ChunkCount: 1})
+		}
+	}
+	for i := range documents {
+		documents[i].ProductID = product.ProductID
+	}
 	return documents, chunks
 }
 
 func upsertDocument(ctx context.Context, tx *sql.Tx, row documentRow) error {
+	var existingMerchant, existingLinkState string
+	var existingProduct sql.NullString
+	e := tx.QueryRowContext(ctx, `SELECT merchant_id,product_id,product_link_state FROM knowledge_documents WHERE document_id=? FOR UPDATE`, row.DocumentID).Scan(&existingMerchant, &existingProduct, &existingLinkState)
+	if e == nil && existingLinkState == "detached" {
+		return fmt.Errorf("import document explicitly detached: %s", row.DocumentID)
+	}
+	if e == nil && (existingMerchant != "m_dataset_001" || (existingProduct.Valid && existingProduct.String != row.ProductID)) {
+		return fmt.Errorf("import document association conflict: %s", row.DocumentID)
+	}
+	if e != nil && e != sql.ErrNoRows {
+		return e
+	}
+	var owner string
+	if e = tx.QueryRowContext(ctx, `SELECT merchant_id FROM products WHERE product_id=?`, row.ProductID).Scan(&owner); e != nil {
+		return e
+	}
+	if owner != "m_dataset_001" {
+		return fmt.Errorf("import product ownership conflict")
+	}
+
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO knowledge_documents (document_id, merchant_id, title, doc_type, content, status, chunk_count, created_at, updated_at)
-		VALUES (?, 'm_dataset_001', ?, ?, ?, 'indexed', ?, ?, ?)
+		INSERT INTO knowledge_documents (document_id, merchant_id, title, doc_type, content, status, chunk_count, created_at, updated_at, product_id,product_link_state)
+		VALUES (?, 'm_dataset_001', ?, ?, ?, 'indexed', ?, ?, ?, ?,'bound')
 		ON DUPLICATE KEY UPDATE title = VALUES(title), doc_type = VALUES(doc_type), content = VALUES(content),
-			status = 'indexed', chunk_count = VALUES(chunk_count), updated_at = VALUES(updated_at)
-	`, row.DocumentID, row.Title, row.DocType, row.Content, row.ChunkCount, time.Now(), time.Now())
+			status = 'indexed', chunk_count = VALUES(chunk_count), updated_at = VALUES(updated_at), product_id=VALUES(product_id),product_link_state='bound' 
+	`, row.DocumentID, row.Title, row.DocType, row.Content, row.ChunkCount, time.Now(), time.Now(), row.ProductID)
 	return err
 }
 
 func upsertChunk(ctx context.Context, tx *sql.Tx, row chunkRow, sortOrder int) error {
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO knowledge_chunks (chunk_id, title, snippet, source, sort_order, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO knowledge_chunks (chunk_id, title, snippet, source, sort_order, created_at, updated_at, content, document_id, chunk_index, content_origin)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'product_import')
 		ON DUPLICATE KEY UPDATE title = VALUES(title), snippet = VALUES(snippet), source = VALUES(source),
+			content = VALUES(content), document_id = VALUES(document_id), chunk_index = VALUES(chunk_index), content_origin = VALUES(content_origin),
 			sort_order = VALUES(sort_order), updated_at = VALUES(updated_at)
-	`, row.ChunkID, row.Title, row.Snippet, row.Source, sortOrder, time.Now(), time.Now())
+	`, row.ChunkID, row.Title, row.Snippet, row.Source, sortOrder, time.Now(), time.Now(), row.Content, row.DocumentID, row.ChunkIndex)
 	return err
 }
 

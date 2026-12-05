@@ -39,7 +39,7 @@ export function useAsyncList<T>(
         setLoading(false);
       }
     }
-  }, deps);
+  }, [enabled, ...deps]);
 
   useEffect(() => {
     void reload();
@@ -74,7 +74,7 @@ export function useAsyncValue<T>(loader: () => Promise<T>, deps: unknown[], enab
         setLoading(false);
       }
     }
-  }, deps);
+  }, [enabled, ...deps]);
 
   useEffect(() => {
     void reload();

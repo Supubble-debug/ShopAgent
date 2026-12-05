@@ -66,6 +66,11 @@ CREATE TABLE IF NOT EXISTS knowledge_chunks (
   chunk_id VARCHAR(64) PRIMARY KEY,
   title VARCHAR(256) NOT NULL,
   snippet TEXT NOT NULL,
+  content MEDIUMTEXT NULL,
+  document_id VARCHAR(64) NULL,
+  chunk_index INT NULL,
+  content_origin VARCHAR(32) NOT NULL DEFAULT '',
+  INDEX idx_knowledge_chunks_document_order (document_id, chunk_index),
   source VARCHAR(256) NOT NULL DEFAULT '',
   sort_order INT NOT NULL DEFAULT 0,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -75,6 +80,9 @@ CREATE TABLE IF NOT EXISTS knowledge_chunks (
 CREATE TABLE IF NOT EXISTS knowledge_documents (
   document_id VARCHAR(64) PRIMARY KEY,
   merchant_id VARCHAR(64) NOT NULL,
+    product_link_state VARCHAR(32) NOT NULL DEFAULT '',
+  product_id VARCHAR(64) NULL,
+    INDEX idx_knowledge_documents_product (product_id),
   title VARCHAR(256) NOT NULL,
   doc_type VARCHAR(64) NOT NULL,
   content MEDIUMTEXT NOT NULL,
@@ -162,6 +170,7 @@ CREATE TABLE IF NOT EXISTS user_messages (
 );
 
 CREATE TABLE IF NOT EXISTS agent_runs (
+  generation_json JSON NULL,
   run_id VARCHAR(64) PRIMARY KEY,
   session_id VARCHAR(64) NOT NULL,
   message_id VARCHAR(64) NOT NULL,
@@ -452,3 +461,34 @@ INSERT IGNORE INTO accounts (account_id, username, password_hash, display_name, 
 ('acct_user_001', 'user', '90aae915da86d3b3a4da7a996bc264bfbaf50a953cbbe8cd3478a2a6ccc7b900', '演示用户', 'user', '', 'active'),
 ('acct_merchant_001', 'merchant', '0b2a8a42a665ad403419c5f3f0d6cea853357272459d8e4c30a0900dd4718ebc', '小猪数码运营', 'merchant', 'm_001', 'active'),
 ('acct_admin_001', 'admin', 'ac0e7d037817094e9e0b4441f9bae3209d67b02fa484917065f71b16109a1a78', '平台管理员', 'admin', '', 'active');
+
+-- Immutable pricing breakdown; coupon ownership is reserved in the checkout transaction.
+CREATE TABLE IF NOT EXISTS order_discount_lines (
+  order_id VARCHAR(64) NOT NULL,
+  line_no INT NOT NULL,
+  type VARCHAR(32) NOT NULL,
+  source_id VARCHAR(64) NOT NULL,
+  name VARCHAR(128) NOT NULL,
+  amount DECIMAL(10,2) NOT NULL,
+  PRIMARY KEY (order_id, line_no)
+) ENGINE=InnoDB;
+
+-- Text execution lease and replay cursor. Runs without this row are historical
+-- or belong to the unchanged realtime voice path.
+CREATE TABLE IF NOT EXISTS agent_run_streams (
+  run_id VARCHAR(64) NOT NULL PRIMARY KEY,
+  last_seq BIGINT NOT NULL DEFAULT 0,
+  replay_floor BIGINT NOT NULL DEFAULT 0,
+  deadline_at DATETIME(6) NOT NULL,
+  finished_at DATETIME(6) NULL,
+  INDEX idx_run_stream_deadline (deadline_at),
+  INDEX idx_run_stream_finished (finished_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS agent_run_output_events (
+  run_id VARCHAR(64) NOT NULL,
+  seq BIGINT NOT NULL,
+  payload JSON NOT NULL,
+  created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (run_id, seq)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

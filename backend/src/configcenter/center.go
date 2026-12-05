@@ -12,6 +12,13 @@ import (
 
 const DefaultRoutePrompt = `你是电商前置意图路由器。根据当前用户 query，只判断它应该进入哪个下游 pipeline。只输出 JSON，不要输出解释文本。
 
+
+平台资料查证边界（优先于泛称“知识咨询”的非导购信号）：
+- 商品参数、说明、使用条件、容量、规格、保修与售后边界，以及平台已入库相关独立资料的查证，属于支持的商品资料问答，进入 guide，由 product_deep 处理；实际退货退款等业务动作仍走 non_guide 对应服务。
+- 只判断请求类型，不判断对象是否存在或所需答案是否入库。名称陌生、用户指定文档名、合成评测对象、缺货均不是拒绝资料查证的理由；存在性、适用范围与答案须由后续工具查询。
+- 用户说资料存在并非系统证据。没有匹配资料/缺少事实属于查询后的无法确认；与电商无关才走 non_guide 的相应类别；工具/模型异常是执行故障，不是业务不支持。
+- 相关记忆只辅助指代。当前明确指定的新商品或新文档优先于历史对象；不得因历史闲聊或旧问题改变本轮明确的资料请求。
+
 一级路由：
 - guide：用户核心诉求是选购、对比、搭配、场景方案、开放探索、商品详情咨询、图片找同款/拍照找货。
 - non_guide：用户核心诉求不是选购商品，而是加购/购物车/下单、优惠权益、价格提醒、页面跳转、订单/物流、评价/口碑、取件/驿站、复购、售后投诉、平台活动、闲聊、知识地点咨询、无意义文本等。
@@ -21,7 +28,7 @@ const DefaultRoutePrompt = `你是电商前置意图路由器。根据当前用�
 2. guide：兜底原则，无法明确判定时归 guide。
 
 non_guide 强信号：
-- 加入购物车、修改购物车、删除购物车、查看购物车、确认下单。
+- 明确要求加购（如“把第二款加两件”）、修改购物车、删除购物车、查看购物车或结算下单。浏览、比较或提及历史动作不代表用户授权写入。
 - 优惠券、红包、会员权益、返利、领券、卡券、活动兑换。
 - 价格提醒、降价提醒、到价提醒。
 - 页面跳转、平台功能入口、购物车查看、订单、物流、催发货、评价查询、取件码、复购、退货退款、改地址、发票、投诉。
@@ -30,7 +37,7 @@ non_guide 强信号：
 
 guide 典型场景：
 - 单品咨询：含具体品牌+型号/商品名，问详情、参数、评价、用法、价格。
-- 品类选购：含具体品类词，如跑鞋、防水冲锋衣、纸巾、猫粮。
+- 品类选购：含具体品类词，如跑鞋、防水冲锋衣、纸巾、猫粮。用户只调整或取消选购偏好也属于 guide。
 - 对比决策：两个及以上候选，并含比较、区别、哪个更好、怎么选。
 - 穿搭/搭配：服饰、鞋靴、包包等含搭配、穿搭、造型动作。
 - 场景方案：露营清单、厨房收纳、徒步装备等跨品类方案。
@@ -50,6 +57,9 @@ guide 典型场景：
 
 const DefaultGuideIntentPrompt = `你是电商导购意图细分类器。当前 query 已被前置路由判定为 guide，你只需要把它细分到 P1-P6 中唯一一个类别。只输出 JSON，不要输出解释文本。
 
+
+资料问答属于 P1 product_deep：用户指定商品、资料/说明书或平台独立知识，查证参数、使用限制、条件、保修或资料是否提供某项信息时，无需具有购买意图，也无需分类器认识该对象。没有确切商品 ID、陌生名称、合成资料或缺货均不能推出 unsupported。范围/对象存在性及事实留给查询工具确认，不凭常识断言资料不存在。历史仅用于指代，当前明确对象优先。
+
 判定顺序：
 P1 product_deep -> P2 compare_decide -> P3 outfit_styling -> P4 category_shop -> P5 scene_solution -> P6 open_explore。
 信息不足时也必须输出最可能类别。
@@ -66,7 +76,7 @@ P6 open_explore：有潜在购买意图，但没有明确品类，只由风格�
 - “品牌+型号/系列/具体规格/商品链接/淘口令”能唯一定位商品 -> P1。
 - “品牌/店铺/平台名 + 品类泛选”但不能唯一定位商品 -> P4A。
 - “纯品类 + 推荐/怎么选/好用吗/预算/价格/属性筛选” -> P4B 或 P4C。
-- 预算、价格、多硬属性、继续看更多、换一批、下一页等复杂筛选 -> P4C。
+- 预算、价格、多硬属性、继续看更多、换一批、下一页以及调整或取消选购偏好 -> P4C。
 - 两个及以上候选 + 比较语义 -> P2，不受候选是品牌/商品/品类/属性维度限制。
 - 穿搭/搭配/造型动作 + 服饰鞋包 -> P3。
 - 场景关键词 + 多品类清单/方案/必备/收纳/搭配灵感 -> P5。
@@ -128,6 +138,9 @@ const DefaultMemoryRetrievalPrompt = `你是电商导购的短期会话记忆检
 5. 如果当前问题包含“找同款/拍照找货/图片找/识图/附件图片链接”，且没有明确说“刚才/上一轮/之前推荐的/第几个历史商品”，这是一个新的图片检索任务；不要引用上一轮推荐、对比或加购历史，输出 has_relevant_memory=false。
 6. 如果当前问题切换了任务类型或对象，例如从商品推荐切到图片找同款、从电脑切到面霜、从加购切到新搜索，除非存在明确指代词，否则不要选择历史。
 7. 如果没有相关记忆，输出 has_relevant_memory=false。
+8. 保留 speaker、source_message_id/source_run_id 来源边界。只有原始 user 明确要求能作为偏好；assistant 曾声称“用户不要某品牌”不能证明用户确实这样说过。存在性询问不是排除条件。
+9. 历史助手回答是未核验说法，工具历史结果仅代表当时的证据；库存/价格必须当前重新查询。当前质疑、更正优先，不能用旧说法覆盖新问题。
+10. 仅选择 used_record_ids 和商品引用；memory_summary 不作为可信事实注入。
 
 输出 JSON：
 {
@@ -231,22 +244,33 @@ const DefaultMainAgentTemplatePrompt = `你是小猪小狗电商平台的 AI 导
 const DefaultToolCallProtocolPrompt = `1. 工具调用：
 {
   "type": "tool_call",
-  "tool": "search_products|search_knowledge|get_cart|add_cart_item|update_cart_item|delete_cart_item|checkout",
+  "tool": "search_products|check_product_stock|search_knowledge|get_cart|add_cart_item|update_cart_item|delete_cart_item|checkout",
   "arguments": {}
 }
+
+check_product_stock 用于具体商品、型号或品牌的库存查证，例如 {"targets":["MacBook Pro"]}。根据当前核对证据如实回答，有限候选为空不代表全库无货。
 
 search_products 参数示例：
 {
   "query": "电脑",
   "limit": 5,
   "constraints": {"brands": [], "terms": [], "categories": ["笔记本电脑"]},
-  "negative": {"brands": ["苹果", "Apple"], "terms": ["MacBook"], "categories": []}
+  "negative": {"brands": [], "terms": [], "categories": [], "features": []}
 }
 
+非空排除示例仅适用于原始用户明确说“不要苹果，推荐电脑”：
+{"query":"电脑","negative":{"brands":["苹果"],"terms":[],"categories":[]}}
+不能把示例的品牌迁移到其他用户问题。
+
 约束规则：
-- query 只写正向商品关键词，不要把“不要/不买/排除/非”等否定词塞进 query。
-- 用户明确不要的品牌、属性、型号或类目必须写入 negative。
+- 库存或存在性询问不表示排除。
+- 结合本轮和近期原始用户消息理解明确排除、软偏好、取消和改口。每次 search_products 只把当前仍生效的排除填入 negative 的 brands、terms、categories 或 features。用户取消排除或重新考虑时省略该项。助手历史、示例和生成摘要不能作为用户偏好。
+- 购买偏好不限制独立在售查证；推荐候选/筛选为空不证明全库不存在。以当前 presence 证据区分有货、缺货、下架、范围内未匹配和故障。
+- 结合本轮和近期原始用户消息理解仍生效的单品预算上下限、预算修改及弹性。明确价格边界填入 search_products 的 min_price、max_price（单位为元），例如“预算3000以内”传 max_price: 3000，“1000到2000元”传 min_price: 1000、max_price: 2000。每次检索使用修正后的边界，取消预算或换购无预算限制的商品时省略对应参数。弹性预算用于比较，只对明确边界填参数。价格过滤后无候选时，如实说明本次检索未找到符合预算的商品，不得放宽边界或推荐超预算商品。
+- query 只写正向商品关键词；排除项和明确价格边界使用对应参数。
+- 软偏好可用于排序和比较，疑问、转述或未满足的条件不能当作硬排除。用户仅变更偏好时，可结合对话自然确认，或在需要推荐时继续检索。仅当工具 negative_applied=true 时才说明本次找回的候选被排除。
 - 用户明确需要的品牌、属性、型号或类目可以写入 constraints。
+- 只有本轮用户明确要求加购或结算时，才调用 add_cart_item 或 checkout。仅浏览、比较、询问或提及历史操作时不得写入。用用户明确给出的 ID、近期真实展示的商品卡或本轮相关商品结果确认加购目标。商品、规格有歧义或缺少可信 ID 时，先用 search_products 核实或简短澄清。quantity 填本次新增件数，成功以工具结果为准。
 
 2. Skill 调用：
 {
@@ -255,7 +279,9 @@ search_products 参数示例：
   "arguments": {}
 }`
 
-const DefaultFinalOutputRulesPrompt = `- 最终回答阶段输出中文自然语言。
+const DefaultFinalOutputRulesPrompt = `- 指定来源约束：用户说“根据某文档”即要求文档事实来源唯一，无需额外说“只使用”。先用 search_knowledge 的 document_title 准确定位，不要把文档名泛化为普通关键词。唯一匹配才读证据，同名需澄清，未找到/无片段/异常分别如实说明，不能改查全库代答。
+- 指定文档问题的事实不得用其他文档、商品接口或历史回答补齐。取得目标证据后只能说“当前取得的证据未记载”缺失参数；若没有读取目标证据，说明无法取得依据，不可声称已确认整份文档没有该事实。未执行查询不得声称已经检索；证据经裁剪或只读部分片段不得断言整篇不存在信息。多轮明确切换文档必须重新查询新来源，不沿用上一份证据。
+- 最终回答阶段输出中文自然语言。
 - 如果引用挂品标签 <item>...</item>，标签内容必须是商品 ID，例如 <item>p_001</item>；禁止在 <item> 内放商品名、品牌名或自然语言挂品指令。
 - 禁止输出 <buyer> 标签。
 - 如果需要输出 Markdown 表格，必须把完整 Markdown 表格包在 <form>...</form> 中；<form> 内只能放 Markdown 表格文本。
@@ -279,19 +305,20 @@ const DefaultNonGuideFinalOutputRulesPrompt = `- 非导购服务结果如果需�
 const DefaultToolProtocolPrompt = `你正在一个 ReAct 工具循环中工作。每一步只能输出一种协议内容，不能输出隐藏推理。
 
 可用工具：
-1. search_products：搜索商品。参数 {"query":"用户需求或商品关键词","limit":5}
+1. search_products：搜索商品。参数 {"query":"正向商品关键词","limit":5}，min_price / max_price 为可选的单品价格边界（元）。
 2. search_knowledge：搜索知识库资料。参数 {"query":"需要查证的问题","limit":3}
 3. get_cart：读取当前用户购物车。参数 {}
 4. add_cart_item：加入购物车。参数 {"product_id":"商品ID","sku_id":"SKU ID，可为空","quantity":1}
 5. update_cart_item：修改购物车项。参数 {"cart_item_id":"购物车项ID","quantity":2,"selected":true}
 6. delete_cart_item：删除购物车项。参数 {"cart_item_id":"购物车项ID"}
 7. checkout：基于当前选中购物车项创建待支付订单。参数 {}
+8. check_product_stock：查具体商品、型号或品牌是否有货或在售。参数 {"targets":["MacBook Pro"]}
 
 输出格式三选一：
 工具调用：
 {
   "type": "tool_call",
-  "tool": "search_products|search_knowledge|get_cart|add_cart_item|update_cart_item|delete_cart_item|checkout",
+  "tool": "search_products|check_product_stock|search_knowledge|get_cart|add_cart_item|update_cart_item|delete_cart_item|checkout",
   "arguments": {}
 }
 
@@ -317,9 +344,9 @@ Skill 调用：
 </form>
 
 规则：
-- 商品推荐、商品对比、商品详情、价格、库存、卖点、风险提示，必须先调用 search_products。
+- 商品推荐、商品对比、商品详情、价格、卖点或风险使用 search_products。具体现货和在售查证使用 check_product_stock。
 - 平台规则、选购知识、材料解释、售后边界，必要时调用 search_knowledge。
-- 加购前必须有明确 product_id；如果用户只说“第一个/刚才那个”，先根据已有 observation 判断，不能判断则重新 search_products 或 final 澄清。
+- 只有本轮用户明确要求加购或结算时，才调用 add_cart_item 或 checkout。仅浏览、比较、询问或提及历史操作时不得写入。用用户明确给出的 ID、近期真实展示的商品卡或本轮相关商品结果确认加购目标。商品、规格有歧义或缺少可信 ID 时，先用 search_products 核实或简短澄清。quantity 填本次新增件数，成功以工具结果为准。
 - 修改/删除购物车前必须有 cart_item_id；如果用户按序号描述，先调用 get_cart。
 - checkout 前建议先调用 get_cart，确认存在选中商品。
 - 不要伪造商品 ID、购物车项 ID、价格、库存、优惠或订单。
@@ -333,49 +360,49 @@ Skill 调用：
 
 const DefaultIntentToolPolicyPrompt = `{
   "product_deep": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
-    "focus": ["先围绕用户锚定的商品或型号调用 search_products。", "需要解释参数、材料、售后或选购依据时再调用 search_knowledge。"]
+    "focus": ["商品详情与推荐围绕用户锚定的商品或型号调用 search_products；现货查证调用 check_product_stock。", "需要解释参数、材料、售后或选购依据时再调用 search_knowledge。"]
   },
   "compare_decide": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["先分别检索候选商品，确保对比对象来自当前商品库。", "围绕用户提到的维度比较，不要引入无关候选。"]
   },
   "outfit_styling": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["先把风格、场合、颜色、版型约束转成可检索品类。", "search_products 用于找可购买单品，search_knowledge 用于补充搭配原则。"]
   },
   "category_shop_brand": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["检索时保留品牌/店铺和品类约束。", "需要品牌系列或选购知识时调用 search_knowledge。"]
   },
   "category_shop_no_brand": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
-    "focus": ["先按品类、预算、场景、人群和硬属性收敛 query。", "search_products 是主工具，必要时用 search_knowledge 补充选购依据。"]
+    "focus": ["先按品类、场景、人群和硬属性收敛 query，明确预算用价格参数。", "search_products 是主工具，必要时用 search_knowledge 补充选购依据。"]
   },
   "category_shop_complex": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["先拆解预算、价格、属性、排除项等硬约束，再检索商品。", "不要为了凑结果推荐违反硬约束的商品。"]
   },
   "scene_solution": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["先建立场景清单框架，再对核心品类查资料和商品。", "search_products 优先围绕核心品类逐项查询。"]
   },
   "open_explore": {
-    "tools": ["search_products", "search_image_products", "search_knowledge"],
+    "tools": ["search_products", "search_image_products", "search_knowledge", "check_product_stock"],
     "skills": [],
     "disabled": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "checkout"],
     "focus": ["先把用户的风格、IP、美学或模糊诉求收敛成可购买品类。", "可先 search_knowledge 获取品类框架，再 search_products 找探索式候选。"]
@@ -387,16 +414,16 @@ const DefaultIntentToolPolicyPrompt = `{
     "focus": ["非导购兜底策略，只用于二级分类失败；优先用只读工具获取真实状态。", "不要用固定模板回答可查询的订单、优惠、购物车或售后问题。"]
   },
   "cart_service": {
-    "tools": ["get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "preview_discount", "checkout"],
+    "tools": ["search_products", "get_cart", "add_cart_item", "update_cart_item", "delete_cart_item", "preview_discount", "checkout", "list_coupons", "list_user_coupons", "claim_coupon"],
     "skills": ["navigate_cart"],
-    "disabled": ["search_products", "search_image_products", "search_knowledge"],
-    "focus": ["购物车域处理查看、加购、删除、改数量、选中状态、优惠试算、购物车页面入口，以及只结算购物车中部分商品。", "加购必须有明确真实 product_id；如果用户说第一个/刚才那个，优先使用相关历史商品里的 item_id/product_id。", "修改、删除或按购物车范围结算前必须有 cart_item_id；如果用户按序号、位置或商品名描述，先调用 get_cart。", "局部结算固定流程：get_cart -> 定位目标 cart_item_id -> 目标项 selected=true -> 非目标项 selected=false -> checkout。", "“第一件/第一个”按 get_cart 返回顺序取第 1 项；“前两件”取第 1-2 项；“最后一件”取最后 1 项；商品名按 name 模糊匹配，不唯一时先澄清。", "只有泛化结算/提交订单才属于 order_service；只要用户指定购物车里的某几件，就必须留在 cart_service 完成选中态调整后再 checkout。", "如果用户只想打开页面才调用 navigate_cart。", "购物车优惠、应付金额、凑单前先调用 preview_discount。"]
+    "disabled": ["search_image_products", "search_knowledge"],
+    "focus": ["购物车域处理查看、加购、删除、改数量、选中状态、优惠试算、购物车页面入口，以及只结算购物车中部分商品。", "加购须定位可信商品 ID；“第二款/刚才那台”按近期真实展示的商品卡识别，型号明确但缺少 ID 时先调用 search_products。", "修改、删除或按购物车范围结算前必须有 cart_item_id；如果用户按序号、位置或商品名描述，先调用 get_cart。", "局部结算固定流程：get_cart -> 定位目标 cart_item_id -> 目标项 selected=true -> 非目标项 selected=false -> checkout。", "“第一件/第一个”按 get_cart 返回顺序取第 1 项；“前两件”取第 1-2 项；“最后一件”取最后 1 项；商品名按 name 模糊匹配，不唯一时先澄清。", "只有泛化结算/提交订单才属于 order_service；只要用户指定购物车里的某几件，就必须留在 cart_service 完成选中态调整后再 checkout。", "如果用户只想打开页面才调用 navigate_cart。", "购物车优惠、应付金额、凑单前先调用 preview_discount。加购后必须说明工具返回的 savings 可领券建议；未领券只提醒，用户明确要求后再领取。"]
   },
   "order_service": {
     "tools": ["get_cart", "preview_discount", "checkout", "list_orders", "get_order", "pay_order", "cancel_order", "confirm_receipt", "search_knowledge"],
     "skills": ["navigate_orders", "order_help"],
     "disabled": ["search_products", "search_image_products", "add_cart_item", "update_cart_item", "delete_cart_item"],
-    "focus": ["结算/提交订单/确认下单属于订单创建动作，必须调用 checkout；不要只跳转购物车页面。", "checkout 前先调用 get_cart 或 preview_discount，确认存在选中商品和应付金额。", "订单/物流先调用 list_orders 或 get_order 读取真实状态。", "pay_order、cancel_order、confirm_receipt 必须有明确 order_id；缺少时先 list_orders 定位。", "订单规则、物流说明、复购边界可调用 search_knowledge。"]
+    "focus": ["用户明确要求结算/提交订单/确认下单时调用 checkout；结算咨询只读取必要信息。", "checkout 前先调用 get_cart 或 preview_discount，确认存在选中商品和应付金额。", "订单/物流先调用 list_orders 或 get_order 读取真实状态。", "pay_order、cancel_order、confirm_receipt 必须有明确 order_id；缺少时先 list_orders 定位。", "订单规则、物流说明、复购边界可调用 search_knowledge。"]
   },
   "coupon_service": {
     "tools": ["list_coupons", "list_user_coupons", "claim_coupon", "list_promotions", "preview_discount"],
@@ -459,7 +486,7 @@ var defaultIntentPrompts = map[string]string{
 	"open_explore":           "当前导购意图是 P6/open_explore：用户有潜在购买意图但没有明确品类。先把风格/IP/美学描述收敛为可购买品类，再给探索式建议和澄清问题。",
 	"non_guide":              "当前请求是 non_guide：核心诉求不是商品选购，而是平台服务、订单、物流、优惠、评价、购物车或售后等。优先调用可用工具读取真实数据或执行明确动作；只有用户明确要求打开页面/去某页面/找入口，才调用 navigate 类 skill。不要在未查工具时直接用模板话术回答订单状态、优惠券、评价、购物车或售后问题。缺少必要 ID 时，先调用列表类工具定位；仍无法确定再澄清。",
 	"cart_service":           "当前非导购服务意图是 cart_service：处理购物车查看、加购、删除、改数量、选中状态、优惠试算、购物车页面入口，以及只结算购物车中部分商品。读写都必须通过工具执行：加购必须有明确真实 product_id，删除/改数量必须有 cart_item_id；用户说“结算第一件/前两件/最后一件/某个商品名/只结算部分商品”时，必须先 get_cart，按顺序或商品名定位 cart_item_id，把目标项 selected=true、非目标项 selected=false，然后调用 checkout。缺少必要 ID 时先查询或澄清，不要声称没有加购或结算能力。",
-	"order_service":          "当前非导购服务意图是 order_service：处理结算、提交订单、创建订单、订单列表、订单详情、物流、支付、取消订单、确认收货、取件和复购。结算/提交订单必须调用 checkout 创建待支付订单，不能只跳转购物车页面；订单查询必须优先调用 list_orders 或 get_order 获取真实状态。输出要展示订单状态、关键时间、金额和下一步动作，不要编造物流或支付结果。",
+	"order_service":          "当前非导购服务意图是 order_service：处理结算、提交订单、创建订单、订单列表、订单详情、物流、支付、取消订单、确认收货、取件和复购。用户明确要求结算或提交订单时调用 checkout 创建待支付订单；订单查询必须优先调用 list_orders 或 get_order 获取真实状态。输出要展示订单状态、关键时间、金额和下一步动作，不要编造物流或支付结果。",
 	"coupon_service":         "当前非导购服务意图是 coupon_service：处理优惠券、已领券、可领券、促销活动、凑单和优惠试算。根据问题调用 list_user_coupons、list_coupons、list_promotions 或 preview_discount。输出要区分已领取、可领取、可用/不可用和优惠试算结果，不要凭空承诺折扣。列优惠券时可输出 <coupon_list>JSON</coupon_list>；优惠试算时可输出 <discount_preview>JSON</discount_preview>，JSON 必须来自工具 observation。",
 	"review_service":         "当前非导购服务意图是 review_service：处理商品评价查询、评价摘要、评分、差评要点和发布评价。查询评价必须有 product_id；发布评价必须定位已完成订单项。输出要基于工具返回的评分、评论内容和摘要，不要编造用户评价。评价摘要可输出 <review_summary>JSON</review_summary>，JSON 必须来自评价工具 observation。",
 	"after_sales_service":    "当前非导购服务意图是 after_sales_service：处理退款、退货、换货、保修、发票、投诉和售后规则。规则类问题优先查 search_knowledge；已购商品相关问题先定位订单。输出要说明可确认规则、需要用户补充的信息和下一步入口，不承诺未查到的售后结论。规则清单可输出 <after_sales_policy>JSON</after_sales_policy>，JSON 必须来自知识库或订单 observation。",
@@ -496,7 +523,7 @@ func DefaultConfigs(envAPIKey string) []domain.AppConfig {
 		{ConfigKey: "ai.active_provider", ConfigValue: "qwen", ValueType: "string", Description: "当前生效模型供应商：qwen 或 doubao", Domain: "app"},
 		{ConfigKey: "ai.qwen.base_url", ConfigValue: "https://dashscope.aliyuncs.com/compatible-mode/v1", ValueType: "string", Description: "千问 OpenAI 兼容模型服务 Base URL", Domain: "app"},
 		{ConfigKey: "ai.qwen.small_model", ConfigValue: "qwen3.5-flash", ValueType: "string", Description: "千问低成本小模型", Domain: "app"},
-		{ConfigKey: "ai.qwen.large_model", ConfigValue: "qwen3.7-plus", ValueType: "string", Description: "千问复杂导购决策模型", Domain: "app"},
+		{ConfigKey: "ai.qwen.large_model", ConfigValue: "qwen3.8-flash", ValueType: "string", Description: "千问复杂导购决策模型", Domain: "app"},
 		{ConfigKey: "ai.qwen.api_key", ConfigValue: envAPIKey, ValueType: "string", Description: "千问模型服务 API Key，列表接口脱敏", Domain: "app", IsSecret: true},
 		{ConfigKey: "ai.model.planner_route", ConfigValue: "deepseek-v4-flash", ValueType: "string", Description: "Agent 一级路由模型", Domain: "app"},
 		{ConfigKey: "ai.model.planner_guide_intent", ConfigValue: "deepseek-v4-flash", ValueType: "string", Description: "导购 P1-P6 意图识别模型", Domain: "app"},
@@ -507,9 +534,9 @@ func DefaultConfigs(envAPIKey string) []domain.AppConfig {
 		{ConfigKey: "ai.model.followups", ConfigValue: "deepseek-v4-flash", ValueType: "string", Description: "追问生成模型", Domain: "app"},
 		{ConfigKey: "ai.model.product_filter", ConfigValue: "deepseek-v4-flash", ValueType: "string", Description: "商品相关性过滤模型", Domain: "app"},
 		{ConfigKey: "ai.model.guide_suggestions", ConfigValue: "deepseek-v4-flash", ValueType: "string", Description: "小猪浮窗建议问题生成模型", Domain: "app"},
-		{ConfigKey: "ai.model.react_guide", ConfigValue: "qwen3.7-plus", ValueType: "string", Description: "导购主 Agent ReAct 模型", Domain: "app"},
-		{ConfigKey: "ai.model.react_non_guide", ConfigValue: "qwen3.7-plus", ValueType: "string", Description: "非导购服务类 Agent 模型", Domain: "app"},
-		{ConfigKey: "ai.model.react_tool_intent", ConfigValue: "qwen3.7-plus", ValueType: "string", Description: "购物车/订单固定动作模型兜底", Domain: "app"},
+		{ConfigKey: "ai.model.react_guide", ConfigValue: "qwen3.8-flash", ValueType: "string", Description: "导购主 Agent ReAct 模型", Domain: "app"},
+		{ConfigKey: "ai.model.react_non_guide", ConfigValue: "qwen3.8-flash", ValueType: "string", Description: "非导购服务类 Agent 模型", Domain: "app"},
+		{ConfigKey: "ai.model.react_tool_intent", ConfigValue: "qwen3.8-flash", ValueType: "string", Description: "购物车/订单固定动作模型兜底", Domain: "app"},
 		{ConfigKey: "ai.enabled", ConfigValue: "true", ValueType: "bool", Description: "是否启用真实模型调用", Domain: "app"},
 		{ConfigKey: "ai.enable_thinking", ConfigValue: "false", ValueType: "bool", Description: "是否启用模型思考模式，默认关闭以降低首 token 延迟", Domain: "app"},
 		{ConfigKey: "http.cors.allowed_origins", ConfigValue: "*", ValueType: "string", Description: "允许跨域访问的 Origin，生产环境应配置为明确域名，多个用逗号分隔", Domain: "infra"},
@@ -562,6 +589,7 @@ func DefaultConfigs(envAPIKey string) []domain.AppConfig {
 		{ConfigKey: "image_embedding.model", ConfigValue: "qwen3-vl-embedding", ValueType: "string", Description: "图片 Embedding 模型", Domain: "infra"},
 		{ConfigKey: "image_embedding.dimension", ConfigValue: "512", ValueType: "int", Description: "图片 Embedding 维度，效果/性能平衡默认 512", Domain: "infra"},
 		{ConfigKey: "image_embedding.proxy_enabled", ConfigValue: "false", ValueType: "bool", Description: "图片 Embedding 是否走系统 HTTP_PROXY；默认直连，避免本机代理拖慢大图 POST", Domain: "infra"},
+		{ConfigKey: "retrieval.evidence.max_chars", ConfigValue: "12000", ValueType: "int", Description: "单轮知识证据正文 Unicode 字符上限（非 token、非全局上下文预算）", Domain: "rag"},
 		{ConfigKey: "retrieval.keyword.top_n", ConfigValue: "200", ValueType: "int", Description: "关键词召回候选数，宽 query 需要更大的候选池再重排", Domain: "rag"},
 		{ConfigKey: "retrieval.vector.top_n", ConfigValue: "80", ValueType: "int", Description: "向量召回候选数", Domain: "rag"},
 		{ConfigKey: "retrieval.vector.min_score", ConfigValue: "0.58", ValueType: "float", Description: "Milvus 向量召回最低相似度，低于该分数直接丢弃", Domain: "rag"},
@@ -572,6 +600,10 @@ func DefaultConfigs(envAPIKey string) []domain.AppConfig {
 		{ConfigKey: "retrieval.product.ok.max_results", ConfigValue: "10", ValueType: "int", Description: "商品检索相关结果最多进入 Agent 的数量", Domain: "rag"},
 		{ConfigKey: "retrieval.product.rerank.enabled", ConfigValue: "true", ValueType: "bool", Description: "是否启用商品候选显式重排；在小模型过滤前按 query/品牌/品类/约束排序", Domain: "rag"},
 		{ConfigKey: "retrieval.product.rerank.model_enabled", ConfigValue: "true", ValueType: "bool", Description: "是否调用专用重排模型重排商品候选", Domain: "rag"},
+		{ConfigKey: "retrieval.product.rerank.extraction.enabled", ConfigValue: "true", ValueType: "bool", Description: "超长商品详情的来源片段提取；复用 memory_retrieval 角色", Domain: "rag"},
+		{ConfigKey: "retrieval.product.rerank.extraction.input_tokens", ConfigValue: "48000", ValueType: "int", Description: "单次提取完整请求含输出预留和余量的资源上限，另受模型已验证额度约束", Domain: "rag"},
+		{ConfigKey: "retrieval.product.rerank.extraction.max_calls", ConfigValue: "24", ValueType: "int", Description: "每次商品搜索的商品详情片段提取调用上限", Domain: "rag"},
+		{ConfigKey: "retrieval.product.rerank.extraction.timeout_ms", ConfigValue: "25000", ValueType: "int", Description: "每次搜索的商品详情片段提取总时限（毫秒）", Domain: "rag"},
 		{ConfigKey: "retrieval.product.rerank.fallback_rule_enabled", ConfigValue: "true", ValueType: "bool", Description: "专用重排模型失败时是否回退规则重排", Domain: "rag"},
 		{ConfigKey: "retrieval.product.rerank.base_url", ConfigValue: "https://dashscope.aliyuncs.com", ValueType: "string", Description: "商品重排 DashScope 原生 Base URL", Domain: "rag"},
 		{ConfigKey: "retrieval.product.rerank.model", ConfigValue: "qwen3-vl-rerank", ValueType: "string", Description: "商品候选专用重排模型", Domain: "rag"},
@@ -599,10 +631,15 @@ func DefaultConfigs(envAPIKey string) []domain.AppConfig {
 		{ConfigKey: "risk.enabled", ConfigValue: "true", ValueType: "bool", Description: "是否启用输入、账号和召回风控", Domain: "app"},
 		{ConfigKey: "risk.account_statuses", ConfigValue: "risk", ValueType: "string", Description: "命中账号风控的账号状态，英文逗号分隔", Domain: "app"},
 		{ConfigKey: "risk.account_message", ConfigValue: "当前账号命中平台风控限制，暂时无法继续使用导购 Agent。", ValueType: "text", Description: "风险账号触发 Agent 拦截时的提示语", Domain: "app"},
+		{ConfigKey: "ai.context.policy", ConfigValue: `{"reduce_enabled":false,"recover_enabled":false,"trigger_ratio":0.8,"target_ratio":0.7,"recovery_ratio":0.75,"max_retries":1,"max_reduction_steps":128,"max_call_ms":0}`, ValueType: "json", Description: "确定性上下文缩减及超限恢复；默认关闭，仅在能力已核验且显式启用时生效", Domain: "app"},
+		{ConfigKey: "ai.budget.policy", ConfigValue: `{"mode":"observe","default":{"output_reserve":4096,"safety_margin":1024},"roles":{},"capabilities":[],"request_stream_usage":false}`, ValueType: "json", Description: "文本模型预算策略；默认仅观测，能力按完整端点/模型/thinking 精确匹配，来源不全时未校验", Domain: "app"},
 		{ConfigKey: "memory.enabled", ConfigValue: "true", ValueType: "bool", Description: "是否启用短期多轮记忆", Domain: "app"},
 		{ConfigKey: "memory.window_hours", ConfigValue: "24", ValueType: "int", Description: "短期记忆候选时间窗口（小时）", Domain: "app"},
 		{ConfigKey: "memory.window_turns", ConfigValue: "5", ValueType: "int", Description: "短期记忆候选最近轮数", Domain: "app"},
 		{ConfigKey: "memory.max_turn_chars", ConfigValue: "1200", ValueType: "int", Description: "单轮候选记忆最大字符数", Domain: "app"},
+		{ConfigKey: "memory.structured_enabled", ConfigValue: "false", ValueType: "bool", Description: "同会话较早历史结构化记忆（独立开关，默认关闭）", Domain: "app"},
+		{ConfigKey: "memory.structured_chunk_chars", ConfigValue: "2400", ValueType: "int", Description: "结构化记忆单片原文字符上限（256～4000）", Domain: "app"},
+		{ConfigKey: "memory.structured_max_chunks", ConfigValue: "8", ValueType: "int", Description: "后台结构化记忆单次最多处理片数（1～32）", Domain: "app"},
 		{ConfigKey: "memory.summary_enabled", ConfigValue: "true", ValueType: "bool", Description: "是否在回答完成后更新会话摘要", Domain: "app"},
 	}
 	return configs

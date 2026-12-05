@@ -166,3 +166,7 @@ Agent trace events are stored in `agent_trace_events` and include planner, retri
 - Duplicate message submissions return the existing run snapshot and do not execute the Agent again.
 - Cart add uses atomic upsert on `(account_id, product_id, sku_id)`.
 - Checkout locks selected cart rows in a transaction, reserves product/SKU stock, creates orders/payments/items, and clears selected cart rows atomically.
+
+## Structured session memory
+
+Optional same-session older-history memory is disabled by default (`memory.structured_enabled=false`). It keeps the existing recent raw-history path, uses the configured `memory_retrieval` / `memory_summary` model roles, and adds migration `010_structured_memory.sql`. See [configuration, source validation, incremental coverage, tests and limitations](../docs/STRUCTURED_SESSION_MEMORY.md).

@@ -3,15 +3,22 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/LYP-leo/xzxg-shop/backend/src/configcenter"
 	"github.com/LYP-leo/xzxg-shop/backend/src/domain"
+	"github.com/LYP-leo/xzxg-shop/backend/src/rag"
 )
 
-const maxReactSteps = 6
+const (
+	maxReactSteps         = 6
+	maxProductSearchCalls = 5
+)
 
 type reactRunResult struct {
 	Observations []toolObservation
@@ -19,6 +26,7 @@ type reactRunResult struct {
 	ProductIDs   []string
 	ChunkIDs     []string
 	LastText     string
+	Generation   *domain.GenerationSummary
 }
 
 type reactStepOutput struct {
@@ -27,56 +35,116 @@ type reactStepOutput struct {
 	RawOutput  string
 	Streamed   bool
 	FinalFound bool
+	Complete   bool
 }
 
-func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan runPlan, query string, attachments []domain.Attachment, emit func(domain.SSEEvent) error) (reactRunResult, error) {
+func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan runPlan, query string, attachments []domain.Attachment, emit func(domain.SSEEvent) error) (result reactRunResult, runErr error) {
 	// runReactAgent 是单轮 Agent 的主执行器。它不负责前置意图识别；进入这里时，
 	// plan 已经由 planner 决定好 route / intent / model。函数内部再完成：
 	// 1. ReAct 决策循环：让模型决定调用哪些工具或 skill；
 	// 2. 工具执行与 observation 回填：把检索、购物车、订单等结果写回上下文；
-	// 3. 最终输出：最后一轮用 <final>...</final> 协议直接流式输出用户文案。
-	result := reactRunResult{}
+	// 3. 最终输出：<final> 正文实时发送，推荐结果的排除说明附在末尾。
+	protectRecommendations := plan.Route == "guide" && !isToolIntent(plan.Intent)
+	defer func() {
+		if protectRecommendations && runErr == nil {
+			runErr = r.guardPreferenceAnswer(ctx, run, &result, emit)
+		}
+	}()
+	result = reactRunResult{Generation: generationFor(ctx)}
+	g := result.Generation
+	g.GenerationStatus = "error"
+	defer func() {
+		if result.LastText != "" && g.GenerationStatus != "success" && g.GenerationStatus != "fallback" {
+			g.GenerationStatus = "partial"
+			g.HadPartialOutput = true
+		}
+	}()
 	if !r.llm.Enabled() {
 		// 没有配置模型 key 时走兜底回答，保证本地开发或模型故障时接口仍可返回。
 		// 这条路径不会调用工具，也不会产生完整 ReAct trace。
-		text := buildAnswer(query, plan, nil)
+		text := "本地尚未启用回答模型，暂时无法生成回答。"
+		g.FallbackUsed = true
+		g.FallbackReason = "model_disabled"
+		g.TerminationReason = "model_disabled"
 		if err := r.emitFallbackAnswer(ctx, run, text, emit); err != nil {
 			return result, err
 		}
 		result.LastText = text
+		g.GenerationStatus = "fallback"
 		return result, nil
 	}
 
 	// ReAct 决策阶段的上下文。system prompt 由基础回答规范、工具协议、子意图 prompt
-	// 和当前子意图允许的工具/skill 策略动态拼接；user prompt 只放本轮 query 与意图信息。
+	// 和当前子意图允许的工具/skill 策略动态拼接；导购另附近期原始用户消息。
+	userPrompt := reactUserPrompt(query, plan)
+	canAdd := r.toolAllowedForPlan(ctx, plan, toolAddCartItem)
+	current := currentActionQuery(query)
+	var sources domain.ProductUserSources
+	if scope, ok := productUserScopeForRun(ctx, run); ok {
+		current = ""
+		if validateProductUserSources(run, scope.Sources) == nil {
+			sources = scope.Sources
+			current = sources.Current.Content
+		}
+	} else if canAdd && run.AccountID != "" && run.SessionID != "" {
+		if persisted, err := r.productUserSources(ctx, run); err == nil {
+			sources = persisted
+			current = sources.Current.Content
+		}
+	}
+	if protectRecommendations {
+		userPrompt += originalShoppingHistory(sources.History)
+	}
+	// Only current original IDs and independently verified product cards seed write authorization.
+	explicitAddProductIDs := productIDSetFromText(current)
+	allowedAddProductIDs := maps.Clone(explicitAddProductIDs)
+	if canAdd {
+		userPrompt += r.displayedCartHistory(ctx, run, sources.History, allowedAddProductIDs)
+	}
 	messages := []ChatMessage{
 		{Role: "system", Content: r.reactSystemPromptForPlan(ctx, plan)},
-		{Role: "user", Content: reactUserPrompt(query, plan)},
+		{Role: "user", Content: userPrompt},
+	}
+
+	documentTitle := explicitDocumentTitle(query)
+	if documentTitle != "" {
+		messages[0].Content += "\n本轮明确指定文档：《" + documentTitle + "》。必须先调用 search_knowledge(document_title=该标题)，所有事实仅来自其证据。不得查商品接口补参数，不得引用其他文档或历史回答。查不到/歧义/故障应按实际状态说明，不得假称已读文档。"
 	}
 
 	// parseFailures 用于处理模型偶发输出非 JSON；searchProductCalls 防止检索工具在同一轮
 	// 里被重复调用太多次。finalAction 先放一个空 final，避免循环异常退出时没有成文入口。
 	parseFailures := 0
 	searchProductCalls := 0
+	lastRecommendationQuery := ""
+	manageRecommendation := managesRecommendationSearch(plan)
 	finalAction := reactAction{Type: "final"}
-	allowedAddProductIDs := productIDSetFromText(query)
+	knowledgeBudget := &rag.EvidenceBudget{}
+	convergence := newReadConvergence()
+	finalReason := ""
+	defer func() { applyFinalQuality(&result) }()
 
 	// ReAct 决策循环。
 	// 这里的每一轮 trace 记为 react.step.N，模型输出有两种合法形态：
 	// - tool_call / skill_call：继续调用工具或 skill，拿到 observation 后进入下一轮；
-	// - <final>...</final>：信息足够，标签内内容直接作为最终回答真流式发给前端。
+	// - <final>...</final>：信息足够，标签内的正文交给上面的回答输出路径。
 	// 这套自定义协议避免了第二次 react.final 大模型调用，同时保留最终回答的 token 级流式体验。
 	for step := 1; step <= maxReactSteps; step++ {
 		if r.store.IsRunCanceled(ctx, run.RunID) {
-			return result, emit(domain.SSEEvent{Type: "error", RunID: run.RunID, Code: "canceled", Message: "已停止生成"})
+			return result, context.Canceled
 		}
 		startedAt := time.Now()
 		// 决策轮也使用 Stream：如果模型输出 JSON，后端先缓冲完整 JSON 再解析；
 		// 如果模型输出 <final>，后端立即进入正文转发，做到单次大模型调用内的最终真流式。
 		stepOutput, err := r.streamReactStep(ctx, run, plan, step, messages, result.ProductIDs, emit)
+		result.LastText = stepOutput.FinalText
 		if err != nil {
+			generationIssue(g, stageName(step), generationCode(err))
 			r.logger.Warn("react step fallback", "run_id", run.RunID, "step", step, "error", err)
-			r.traceLLM(ctx, run, fmt.Sprintf("react.step.%d", step), plan.AnswerModel, startedAt, err, llmPromptMetadata(messages, 0.1, map[string]any{"route": plan.Route, "intent": plan.ReferenceIntent(), "protocol": "json_or_final_tag"}))
+			r.traceLLM(ctx, run, fmt.Sprintf("react.step.%d", step), plan.AnswerModel, startedAt, err, llmPromptMetadata(messages, 0.1, map[string]any{"route": plan.Route, "intent": plan.ReferenceIntent(), "protocol": "json_or_final_tag", "raw_output": stepOutput.RawOutput, "filtered_output": stepOutput.FinalText, "protocol_complete": stepOutput.Complete}))
+			var delivery *DeliveryError
+			if result.LastText != "" || errors.Is(err, context.Canceled) || errors.As(err, &delivery) {
+				return result, err
+			}
 			break
 		}
 		// 每一轮原始模型输出都写入 trace。管理员页面可据此判断模型是选错工具、
@@ -91,22 +159,35 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 			"final_found": stepOutput.FinalFound,
 		}))
 
-		if stepOutput.FinalFound {
+		if stepOutput.FinalFound && strings.TrimSpace(stepOutput.FinalText) != "" {
+			g.GenerationStatus = "success"
+			g.ProtocolComplete = true
+			g.TerminationReason = "final_complete"
 			finalAction = reactAction{Type: "final"}
 			result.LastText = stepOutput.FinalText
 			break
 		}
 
+		if stepOutput.FinalFound {
+			generationIssue(g, stageName(step), "filtered_output_empty")
+			break
+		}
+		if strings.TrimSpace(stepOutput.RawOutput) == "" {
+			generationIssue(g, stageName(step), "raw_output_empty")
+			break
+		}
 		action, err := parseReactAction(stepOutput.RawOutput)
 		if err != nil {
 			// 模型没有按协议输出 JSON 时，把错误输出作为 assistant 历史保留，再追加一条
 			// 明确纠偏指令。连续两次失败就跳出，避免一次请求无限消耗模型调用。
+			generationIssue(g, stageName(step), "react_parse_error")
 			parseFailures++
 			messages = append(messages,
 				ChatMessage{Role: "assistant", Content: stepOutput.RawOutput},
 				ChatMessage{Role: "user", Content: `上一轮输出不是合法协议。需要工具时严格输出 {"type":"tool_call",...} 或 {"type":"skill_call",...}；信息足够时输出 <final>最终回答</final>。不要把最终回答放进 JSON。`},
 			)
 			if parseFailures >= 2 {
+				generationIssue(g, stageName(step), "repeated_protocol_error")
 				break
 			}
 			continue
@@ -121,6 +202,9 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 		}
 
 		if action.Type == "final" {
+			if strings.TrimSpace(action.Text) == "" {
+				generationIssue(g, stageName(step), "final_output_empty")
+			}
 			// final 是 ReAct 循环的结束信号，同时 text 字段也是最终用户文案。
 			// 后续不会再调用第二次 LLM，只会进入 emitReactFinalText 做格式校验、
 			// <buyer> 清理、<item> 白名单过滤和 product_card 事件输出。
@@ -156,7 +240,7 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 				ChatMessage{Role: "assistant", Content: stepOutput.RawOutput},
 				// observation 回填给模型，下一轮它才能基于刚才的执行结果决定继续调用工具
 				// 还是输出 final。这里保留 assistant 的原 JSON 输出，便于模型理解上下文轨迹。
-				ChatMessage{Role: "user", Content: "Observation:\n" + observationForModel(observation) + "\n\n继续。需要更多信息则继续输出 tool_call 或 skill_call JSON；信息足够则输出 <final>最终回答</final>。"},
+				observationMessage(observation),
 			)
 			continue
 		}
@@ -169,44 +253,75 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 			)
 			continue
 		}
-		if action.Tool == toolSearchProducts {
-			// search_products 是最容易被模型反复调用的工具；这里给单轮请求加上上限。
-			// 超过上限后强制要求基于已有 observation 成文或澄清，避免请求耗时失控。
-			searchProductCalls++
-			if searchProductCalls > 2 {
-				messages = append(messages,
-					ChatMessage{Role: "assistant", Content: stepOutput.RawOutput},
-					ChatMessage{Role: "user", Content: `search_products 已连续调用过多。请基于已有 observation 输出 <final>最终回答</final>。`},
-				)
-				continue
-			}
+		if documentTitle != "" && (action.Tool == toolSearchProducts || action.Tool == toolCheckProductStock) {
+			r.trace(ctx, run, "source_guard", "blocked_product_lookup", "", "ok", 0, "", map[string]any{"document_title": documentTitle})
+			messages = append(messages, ChatMessage{Role: "assistant", Content: stepOutput.RawOutput}, ChatMessage{Role: "user", Content: "本轮指定文档查证不能用商品接口补齐。请调用 search_knowledge 并携带 document_title；未取得目标依据时如实说明。"})
+			continue
+		}
+		if action.Tool == toolSearchProducts && searchProductCalls >= maxProductSearchCalls {
+			finalReason = "search_budget"
+			break
 		}
 
+		if prior, duplicate := convergence.duplicate(action); duplicate {
+			messages = append(messages, ChatMessage{Role: "assistant", Content: stepOutput.RawOutput}, observationMessage(prior))
+			finalReason = "repeated_query"
+			r.trace(ctx, run, "react.convergence", "read_budget", "", "ok", 0, "", map[string]any{"reason": finalReason, "tool": action.Tool, "arguments": json.RawMessage(action.Arguments), "tool_reexecuted": false})
+			break
+		}
 		if err := r.emitStatus(ctx, run.RunID, "tool", statusTextForTool(action.Tool), emit); err != nil {
 			return result, err
 		}
 		// 真正执行工具。executeTool 内部会根据 tool 名走商品检索、知识检索、购物车、
 		// 订单等后端能力，并统一返回 toolObservation。
 		observation := r.executeTool(ctx, run, action, toolExecutionContext{
-			AllowedAddProductIDs: allowedAddProductIDs,
-			Attachments:          attachments,
+			AllowedAddProductIDs:    allowedAddProductIDs,
+			TrustedDocumentTitle:    documentTitle,
+			KnowledgeBudget:         knowledgeBudget,
+			Attachments:             attachments,
+			ManagedRecommendation:   manageRecommendation,
+			LastRecommendationQuery: lastRecommendationQuery,
 		})
+		if action.Tool == toolSearchProducts && (observation.OK || (observation.Error == nil && observation.Result["execution_status"] == "error")) {
+			searchProductCalls++
+		}
+		if selection, ok := observation.Result["recommendation_search"].(recommendationQueryDecision); ok && selection.ExecutedQuery != "" {
+			lastRecommendationQuery = selection.ExecutedQuery
+		}
+		filteredIDs := observation.priceDroppedIDs
+		if excludedIDs, _ := observation.Result["excluded_product_ids"].([]string); protectRecommendations && len(excludedIDs) > 0 {
+			filteredIDs = appendUnique(filteredIDs, excludedIDs...)
+		}
+		if len(filteredIDs) > 0 {
+			result.ProductIDs = slices.DeleteFunc(result.ProductIDs, func(id string) bool {
+				return slices.Contains(filteredIDs, id)
+			})
+			for _, id := range filteredIDs {
+				if !explicitAddProductIDs[id] {
+					delete(allowedAddProductIDs, id)
+				}
+			}
+		}
 		result.Observations = append(result.Observations, observation)
 		if observation.RelevanceStatus == "" || observation.RelevanceStatus == relevanceOK {
 			// 只有相关性通过的商品 ID 才进入最终允许挂品列表。
 			// 后续 <item> 过滤器会用这个白名单拦截模型编造或弱相关商品。
 			result.ProductIDs = appendUnique(result.ProductIDs, observation.ProductIDs...)
-			if action.Tool == toolSearchProducts {
+			if action.Tool == toolSearchProducts && observation.OK && observation.RelevanceStatus == relevanceOK {
 				addProductIDsToSet(allowedAddProductIDs, observation.ProductIDs...)
 			}
 		}
 		result.ChunkIDs = appendUnique(result.ChunkIDs, observation.ChunkIDs...)
 		// 工具 observation 尽量完整写入 trace：包含候选、剔除项、相关性原因和原始结果。
 		// 这样排查“召回不准/模型没用工具结果/挂了无关商品”时，不需要重新复现请求。
-		r.trace(ctx, run, "tools", action.Tool, "", traceStatus(observation.OK), observation.DurationMS, "", map[string]any{
+		r.trace(ctx, run, "tools", action.Tool, "", toolTraceStatus(observation), observation.DurationMS, "", map[string]any{
 			"ok":                    observation.OK,
 			"message":               observation.Message,
+			"error":                 observation.Error,
+			"operation":             observation.Operation,
 			"arguments":             json.RawMessage(action.Arguments),
+			"arguments_raw":         string(action.Arguments),
+			"action_ref":            action.ActionRef,
 			"result":                observation.Result,
 			"observation":           observation,
 			"observation_json":      observationForModel(observation),
@@ -217,7 +332,11 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 			"relevance_reason":      observation.RelevanceReason,
 			"chunk_ids":             observation.ChunkIDs,
 			"result_item_count":     resultItemCount(observation.Result),
-			"result_truncated":      false,
+			"result_truncated":      knowledgeEvidenceLimited(observation),
+			"execution_status":      observation.Result["execution_status"],
+			"evidence_status":       observation.Result["evidence_status"],
+			"evidence_budget":       observation.Result["evidence_budget"],
+			"channels":              observation.Result["channels"],
 			"admin_visible_note":    "工具结果完整写入 trace，管理员页面可直接排查检索片段、弱相关候选、剔除原因和工具返回。",
 		})
 		if err := r.emitThinkingStep(ctx, run.RunID, domain.ThoughtStep{
@@ -243,28 +362,117 @@ func (r *Runtime) runReactAgent(ctx context.Context, run domain.AgentRun, plan r
 				return result, err
 			}
 		}
+		if err := emitCartSavingsBlocks(run.RunID, observation, emit); err != nil {
+			return result, err
+		}
 
 		messages = append(messages,
 			ChatMessage{Role: "assistant", Content: stepOutput.RawOutput},
 			// 把工具结果回填给下一轮模型。注意 observationForModel 是给模型看的压缩 JSON，
 			// trace 里仍然保留更完整的 observation，便于后台排查。
-			ChatMessage{Role: "user", Content: "Observation:\n" + observationForModel(observation) + "\n\n继续。需要更多信息则继续输出 tool_call 或 skill_call JSON；信息足够则输出 <final>最终回答</final>。"},
+			observationMessage(observation),
 		)
+		if convergence.observe(action, observation) {
+			finalReason = "no_new_related_evidence"
+			break
+		}
+
 	}
 
-	result.FinalBlocks = blocksFromReact(finalAction, result.ProductIDs, result.ChunkIDs)
+	if result.LastText == "" && finalAction.Text == "" && (len(g.Issues) == 0 || searchProductCalls == maxProductSearchCalls) {
+		if finalReason == "" {
+			finalReason = "step_limit"
+		}
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		if r.store.IsRunCanceled(ctx, run.RunID) {
+			return result, context.Canceled
+		}
+		messages = append(messages, finalizationInstruction(finalReason))
+		started := time.Now()
+		output, err := r.streamReactStep(ctx, run, plan, maxReactSteps+1, messages, result.ProductIDs, emit)
+		result.LastText = output.FinalText
+		r.traceLLM(ctx, run, "react.final_reserved", plan.AnswerModel, started, err, llmPromptMetadata(messages, 0.3, map[string]any{"reason": finalReason, "protocol_complete": output.Complete, "tool_execution_allowed": false}))
+		if err != nil {
+			if generationCode(err) != "final_tag_unclosed" || !output.Streamed || output.FinalText == "" {
+				generationIssue(g, "react.final_reserved", generationCode(err))
+				return result, err
+			}
+			if _, ok := salvageFinalReservedText(output.RawOutput); !ok {
+				generationIssue(g, "react.final_reserved", "final_protocol_error")
+				return result, &LLMError{Code: "final_protocol_error"}
+			}
+		} else if !output.FinalFound || output.FinalText == "" || !output.Complete {
+			salvaged, ok := salvageFinalReservedText(output.RawOutput)
+			if !ok {
+				generationIssue(g, "react.final_reserved", "final_protocol_error")
+				return result, &LLMError{Code: "final_protocol_error"}
+			}
+			if !output.Streamed {
+				if err := r.emitReactFinalText(ctx, run, plan, query, reactAction{Type: "final", Text: salvaged}, &result, emit); err != nil {
+					return result, err
+				}
+			}
+		}
+		g.GenerationStatus = "success"
+		g.ProtocolComplete = true
+		g.TerminationReason = finalReason + "_finalized"
+		r.trace(ctx, run, "react.convergence", "finalized", plan.AnswerModel, "ok", 0, "", map[string]any{"reason": finalReason, "reserved_calls": 1, "observation_count": len(result.Observations)})
+	}
+	result.FinalBlocks = append(result.FinalBlocks, blocksFromReact(finalAction, result.ProductIDs, result.ChunkIDs)...)
 	// finalAction.blocks 是模型在决策阶段声明的引用块；result.ProductIDs / ChunkIDs 是工具
 	// 实际返回并通过校验的引用。blocksFromReact 会把二者合并成最终结构化引用。
 	if result.LastText == "" {
-		if err := r.emitReactFinalText(ctx, run, plan, query, finalAction, result, emit); err != nil {
+		if err := r.emitReactFinalText(ctx, run, plan, query, finalAction, &result, emit); err != nil {
 			return result, err
 		}
 	}
 	return result, nil
 }
 
-func (r *Runtime) streamReactStep(ctx context.Context, run domain.AgentRun, plan runPlan, step int, messages []ChatMessage, allowedProductIDs []string, emit func(domain.SSEEvent) error) (reactStepOutput, error) {
-	output := reactStepOutput{}
+func salvageFinalReservedText(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	stripped := strings.TrimSpace(stripFinalTags(trimmed))
+	if stripped == "" {
+		return "", false
+	}
+	if action, err := parseReactAction(stripped); err == nil {
+		if action.Type == "tool_call" || action.Type == "skill_call" {
+			return "", false
+		}
+		if action.Type == "final" {
+			stripped = strings.TrimSpace(stripFinalTags(action.Text))
+		}
+	} else if looksLikeToolOrSkillCallJSON(stripped) {
+		return "", false
+	}
+	if stripped == "" {
+		return "", false
+	}
+	if strings.TrimSpace(newStreamTextFilter(nil).Clean(stripped)) == "" {
+		return "", false
+	}
+	return stripped, true
+}
+
+func stripFinalTags(text string) string {
+	return strings.NewReplacer("<final>", "", "</final>", "", "<FINAL>", "", "</FINAL>", "").Replace(text)
+}
+
+func looksLikeToolOrSkillCallJSON(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "```") {
+		return false
+	}
+	return strings.Contains(trimmed, `"tool_call"`) || strings.Contains(trimmed, `"skill_call"`)
+}
+
+func (r *Runtime) streamReactStep(ctx context.Context, run domain.AgentRun, plan runPlan, step int, messages []ChatMessage, allowedProductIDs []string, emit func(domain.SSEEvent) error) (output reactStepOutput, stepErr error) {
+
 	var raw strings.Builder
 	var finalText strings.Builder
 	var prefix strings.Builder
@@ -275,9 +483,9 @@ func (r *Runtime) streamReactStep(ctx context.Context, run domain.AgentRun, plan
 
 	filter := r.newAgentOutputFilter(ctx, run, allowedProductIDs, emit, &filterErr)
 
-	err := r.llm.Stream(ctx, plan.AnswerModel, messages, 0.3, func(delta string) error {
+	err := r.streamForRole(ctx, run, reactBudgetRole(plan), plan.AnswerModel, messages, 0.3, func(delta string) error {
 		if r.store.IsRunCanceled(ctx, run.RunID) {
-			return emit(domain.SSEEvent{Type: "error", RunID: run.RunID, Code: "canceled", Message: "已停止生成"})
+			return context.Canceled
 		}
 		raw.WriteString(delta)
 		if doneFinal {
@@ -302,20 +510,31 @@ func (r *Runtime) streamReactStep(ctx context.Context, run domain.AgentRun, plan
 		}
 		return r.forwardFinalDelta(run, delta, &finalText, &finalPending, filter, emit, &doneFinal, &filterErr)
 	})
+	// Preserve all generated/filtered text even when transport/protocol fails.
+	if inFinal && !doneFinal && finalPending.Len() > 0 && !strings.HasPrefix("</final>", finalPending.String()) {
+		if flushErr := r.emitCleanFinalText(run, finalPending.String(), &finalText, filter, emit, &filterErr); err == nil {
+			err = flushErr
+		}
+		finalPending.Reset()
+	}
+	output.RawOutput = raw.String()
+	output.FinalText = finalText.String()
+	output.Streamed = output.FinalFound
+	output.Complete = doneFinal
 	if err != nil {
 		return output, err
 	}
 	if filterErr != nil {
 		return output, filterErr
 	}
-	if inFinal && !doneFinal && finalPending.Len() > 0 {
+	if inFinal && !doneFinal && finalPending.Len() > 0 && !strings.HasPrefix("</final>", finalPending.String()) {
 		if err := r.emitCleanFinalText(run, finalPending.String(), &finalText, filter, emit, &filterErr); err != nil {
 			return output, err
 		}
 	}
-	output.RawOutput = raw.String()
-	output.FinalText = strings.TrimSpace(finalText.String())
-	output.Streamed = output.FinalFound
+	if inFinal && !doneFinal {
+		return output, &LLMError{Code: "final_tag_unclosed"}
+	}
 	return output, nil
 }
 
@@ -350,17 +569,20 @@ func (r *Runtime) emitCleanFinalText(run domain.AgentRun, text string, finalText
 	if *filterErr != nil {
 		return *filterErr
 	}
-	if clean == "" {
+	if clean == "" || finalText.Len() == 0 && strings.TrimSpace(clean) == "" {
 		return nil
 	}
-	finalText.WriteString(clean)
 	if err := emit(domain.SSEEvent{Type: "content_delta", RunID: run.RunID, Part: &domain.AgentBlock{Type: "text", Content: clean}}); err != nil {
 		return err
 	}
-	return emit(domain.SSEEvent{Type: "text_delta", RunID: run.RunID, Delta: clean})
+	if err := emit(domain.SSEEvent{Type: "text_delta", RunID: run.RunID, Delta: clean}); err != nil {
+		return err
+	}
+	finalText.WriteString(clean)
+	return nil
 }
 
-func (r *Runtime) emitReactFinalText(ctx context.Context, run domain.AgentRun, plan runPlan, query string, finalAction reactAction, result reactRunResult, emit func(domain.SSEEvent) error) error {
+func (r *Runtime) emitReactFinalText(ctx context.Context, run domain.AgentRun, plan runPlan, query string, finalAction reactAction, result *reactRunResult, emit func(domain.SSEEvent) error) error {
 	if err := r.emitStatus(ctx, run.RunID, "answer", "正在整理回答", emit); err != nil {
 		return err
 	}
@@ -369,7 +591,7 @@ func (r *Runtime) emitReactFinalText(ctx context.Context, run domain.AgentRun, p
 	fallbackUsed := false
 	if rawText == "" {
 		fallbackUsed = true
-		rawText = buildAnswer(query, plan, nil)
+		rawText = generationFallbackFor(result.Generation.TerminationReason)
 	}
 
 	var content strings.Builder
@@ -381,15 +603,31 @@ func (r *Runtime) emitReactFinalText(ctx context.Context, run domain.AgentRun, p
 	}
 	if clean == "" {
 		fallbackUsed = true
-		clean = buildAnswer(query, plan, nil)
+		clean = generationFallbackFor(result.Generation.TerminationReason)
 	}
 	content.WriteString(clean)
+	g := result.Generation
+	if fallbackUsed {
+		g.FallbackUsed = true
+		g.FallbackReason = g.TerminationReason
+		if g.FallbackReason == "" {
+			g.FallbackReason = "filtered_output_empty"
+			generationIssue(g, "react.final_format", g.FallbackReason)
+		}
+	}
 	result.LastText = clean
 	if err := emit(domain.SSEEvent{Type: "content_delta", RunID: run.RunID, Part: &domain.AgentBlock{Type: "text", Content: clean}}); err != nil {
 		return err
 	}
 	if err := emit(domain.SSEEvent{Type: "text_delta", RunID: run.RunID, Delta: clean}); err != nil {
 		return err
+	}
+	if fallbackUsed {
+		g.GenerationStatus = "fallback"
+	} else {
+		g.GenerationStatus = "success"
+		g.ProtocolComplete = true
+		g.TerminationReason = "final_complete"
 	}
 	r.trace(ctx, run, "react.final_format", "format_check", "", "ok", time.Since(startedAt).Milliseconds(), "", map[string]any{
 		"route":               plan.Route,
@@ -405,111 +643,14 @@ func (r *Runtime) emitReactFinalText(ctx context.Context, run domain.AgentRun, p
 	return nil
 }
 
-func (r *Runtime) streamReactFinal(ctx context.Context, run domain.AgentRun, plan runPlan, query string, messages []ChatMessage, finalAction reactAction, result reactRunResult, emit func(domain.SSEEvent) error) error {
-	if err := r.emitStatus(ctx, run.RunID, "answer", "正在生成回答", emit); err != nil {
-		return err
-	}
-	finalInstruction := map[string]any{
-		"user_query": query,
-		"route":      plan.Route,
-		"intent":     plan.ReferenceIntent(),
-		// final_hint 来自第一阶段的 final action，只应是“为什么信息足够回答”的短提示。
-		// 如果模型在第一阶段误把完整 Markdown 回答塞进这里，最终成文轮可能会复述；
-		// 因此 prompt 和后续防护都应继续收紧这个字段的长度和格式。
-		"final_hint":                finalAction.Text,
-		"final_allowed_product_ids": result.ProductIDs,
-		"product_ids":               result.ProductIDs,
-		"chunk_ids":                 result.ChunkIDs,
-		"observations":              compactObservations(result.Observations),
-	}
-	payload, _ := json.Marshal(finalInstruction)
-	streamMessages := []ChatMessage{
-		{Role: "system", Content: r.finalSystemPromptForPlan(ctx, plan)},
-	}
-	for _, message := range messages[1:] {
-		streamMessages = append(streamMessages, message)
-	}
-	streamMessages = append(streamMessages,
-		ChatMessage{
-			Role:    "user",
-			Content: string(payload),
-		},
-	)
-
-	startedAt := time.Now()
-	var content strings.Builder
-	var rawContent strings.Builder
-	var filterErr error
-	filter := r.newAgentOutputFilter(ctx, run, result.ProductIDs, emit, &filterErr)
-	err := r.llm.Stream(ctx, plan.AnswerModel, streamMessages, 0.4, func(delta string) error {
-		if r.store.IsRunCanceled(ctx, run.RunID) {
-			return emit(domain.SSEEvent{Type: "error", RunID: run.RunID, Code: "canceled", Message: "已停止生成"})
-		}
-		rawContent.WriteString(delta)
-		clean := filter.Clean(delta)
-		if filterErr != nil {
-			return filterErr
-		}
-		if clean == "" {
-			return nil
-		}
-		content.WriteString(clean)
-		if err := emit(domain.SSEEvent{Type: "content_delta", RunID: run.RunID, Part: &domain.AgentBlock{Type: "text", Content: clean}}); err != nil {
-			return err
-		}
-		return emit(domain.SSEEvent{Type: "text_delta", RunID: run.RunID, Delta: clean})
-	})
-	if err != nil {
-		r.logger.Warn("react final stream fallback", "run_id", run.RunID, "error", err, "model", plan.AnswerModel)
-		r.traceLLM(ctx, run, "react.final", plan.AnswerModel, startedAt, err, llmPromptMetadata(streamMessages, 0.4, map[string]any{"route": plan.Route, "intent": plan.ReferenceIntent()}))
-		if content.Len() > 0 {
-			return r.emitReactFinalBlocks(run.RunID, result.FinalBlocks, emit)
-		}
-		if strings.TrimSpace(finalAction.Text) != "" {
-			if err := r.emitFallbackAnswer(ctx, run, finalAction.Text, emit); err != nil {
-				return err
-			}
-			return r.emitReactFinalBlocks(run.RunID, result.FinalBlocks, emit)
-		}
-		if err := r.emitFallbackAnswer(ctx, run, buildAnswer(query, plan, nil), emit); err != nil {
-			return err
-		}
-		return r.emitReactFinalBlocks(run.RunID, result.FinalBlocks, emit)
-	}
-	r.traceLLM(ctx, run, "react.final", plan.AnswerModel, startedAt, nil, llmPromptMetadata(streamMessages, 0.4, map[string]any{
-		"route":                     plan.Route,
-		"intent":                    plan.ReferenceIntent(),
-		"raw_length":                len([]rune(rawContent.String())),
-		"raw_output":                rawContent.String(),
-		"filtered_length":           len([]rune(content.String())),
-		"filtered_output":           content.String(),
-		"stream_filter_used":        true,
-		"final_allowed_product_ids": result.ProductIDs,
-	}))
-	return r.emitReactFinalBlocks(run.RunID, result.FinalBlocks, emit)
-}
-
-func (r *Runtime) emitReactFinalBlocks(runID string, blocks []domain.AgentBlock, emit func(domain.SSEEvent) error) error {
-	for i := range blocks {
-		block := blocks[i]
-		if block.Type == "" {
-			continue
-		}
-		r.logger.Debug("agent final block", "run_id", runID, "type", block.Type)
-		if err := emit(domain.SSEEvent{Type: "block_delta", RunID: runID, Block: &block}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (r *Runtime) newAgentOutputFilter(ctx context.Context, run domain.AgentRun, allowedProductIDs []string, emit func(domain.SSEEvent) error, filterErr *error) *streamTextFilter {
+	catalog := r.storeDependencies().catalog
 	return newStreamTextFilter(allowedProductIDs, streamFilterCallbacks{
 		OnItem: func(productID string) {
 			if *filterErr != nil {
 				return
 			}
-			product, ok := r.store.GetProduct(ctx, productID)
+			product, ok := catalog.GetProduct(ctx, productID)
 			if !ok {
 				return
 			}
@@ -540,22 +681,11 @@ func (r *Runtime) reactSystemPromptForPlan(ctx context.Context, plan runPlan) st
 		"final_output_rules":  r.finalOutputRulesPrompt(ctx, plan),
 		"intent_output_rules": outputRules,
 	}
-	return renderPromptTemplate(template, replacements)
-}
-
-func (r *Runtime) finalSystemPromptForPlan(ctx context.Context, plan runPlan) string {
-	intent := plan.ReferenceIntent()
-	intentPrompt := normalizeIntentPromptForRuntime(r.stringConfig(ctx, "agent.prompt.intent."+intent, configcenter.DefaultIntentPrompt(intent)))
-	brief, outputRules := splitIntentPrompt(intentPrompt)
-	parts := []string{
-		"你是小猪小狗电商平台的 AI 导购主 Agent。最终回答阶段只输出中文自然语言，不输出隐藏推理。",
-		brief,
-		"输出规范：\n" + r.finalOutputRulesPrompt(ctx, plan),
+	prompt := renderPromptTemplate(template, replacements) + "\n\n" + productEvidenceRules + "\n\n" + knowledgeFinalRules
+	if r.toolAllowedForPlan(ctx, plan, toolCheckProductStock) {
+		prompt += "\n\n用户询问具体商品、型号或品牌有货、在售或质疑找不到时，用 check_product_stock 逐一核实，并依据本轮证据回答。带场景、属性或推荐诉求的开放问题用 search_products。有限候选或词项核对无匹配都不能证明全库无货；查询失败如实说明。库存证据不授权挂品或加购。"
 	}
-	if strings.TrimSpace(outputRules) != "" {
-		parts = append(parts, "当前子意图输出要求：\n"+outputRules)
-	}
-	return strings.Join(parts, "\n\n")
+	return prompt
 }
 
 func reactUserPrompt(query string, plan runPlan) string {
@@ -641,6 +771,8 @@ func splitIntentPrompt(raw string) (string, string) {
 
 func statusTextForTool(tool string) string {
 	switch tool {
+	case toolCheckProductStock:
+		return "正在核对商品库存"
 	case toolSearchProducts:
 		return "正在检索商品"
 	case toolSearchImage:
@@ -790,25 +922,6 @@ func filterAllowedProductIDs(ids []string, allowed []string) []string {
 		out = append(out, id)
 	}
 	return out
-}
-
-func compactObservations(observations []toolObservation) []map[string]any {
-	items := make([]map[string]any, 0, len(observations))
-	for _, observation := range observations {
-		items = append(items, map[string]any{
-			"tool":                  observation.Tool,
-			"ok":                    observation.OK,
-			"message":               observation.Message,
-			"result":                observation.Result,
-			"duration_ms":           observation.DurationMS,
-			"relevance_status":      observation.RelevanceStatus,
-			"relevance_reason":      observation.RelevanceReason,
-			"product_ids":           observation.ProductIDs,
-			"candidate_product_ids": observation.CandidateProductIDs,
-			"dropped_product_ids":   observation.DroppedProductIDs,
-		})
-	}
-	return items
 }
 
 func resultItemCount(result map[string]any) int {

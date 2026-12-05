@@ -90,7 +90,7 @@ func TestProductSearchRelevanceDropsStructuredNegativeBrand(t *testing.T) {
 
 func TestProductSearchRerankPrioritizesStructuredConstraints(t *testing.T) {
 	runtime := &Runtime{configs: configcenter.NewMemoryCenter(configcenter.DefaultConfigs(""))}
-	result := runtime.rerankProductsForSearch(context.Background(), "华为电脑 笔记本", []domain.ProductCard{
+	result := runtime.rerankProductsForSearch(context.Background(), productRerankInput{RecallQuery: "华为电脑 笔记本"}, []domain.ProductCard{
 		{
 			ProductID:     "p_huawei_tablet",
 			Name:          "华为 MatePad Pro 平板电脑",
@@ -112,7 +112,7 @@ func TestProductSearchRerankPrioritizesStructuredConstraints(t *testing.T) {
 			Brands:     []string{"华为"},
 			Categories: []string{"笔记本电脑"},
 		},
-	}, nil)
+	}, nil, nil)
 	if len(result.Products) != 2 {
 		t.Fatalf("products len = %d, want 2", len(result.Products))
 	}

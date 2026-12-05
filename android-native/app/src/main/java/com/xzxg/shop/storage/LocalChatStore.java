@@ -10,6 +10,8 @@ import android.database.sqlite.SQLiteOpenHelper;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public class LocalChatStore extends SQLiteOpenHelper {
     private static final String SESSION_PREFS = "xzxg_session";
@@ -47,6 +49,85 @@ public class LocalChatStore extends SQLiteOpenHelper {
             addColumnIfMissing(db, "sessions", "account_id", "TEXT NOT NULL DEFAULT ''");
             createIndexes(db);
         }
+    }
+
+    // Persist the logical message before networking. Attempt IDs in the stream
+    // controller are intentionally separate and may change on reconnect.
+    private String outgoingKey(String localSessionId) {
+        String account = currentAccountId();
+        if (account.isEmpty()) throw new IllegalStateException("请先登录后恢复消息");
+        return account + ":" + localSessionId;
+    }
+
+    public synchronized JSONObject pendingOutgoingMessage(String localSessionId) {
+        String raw = appContext.getSharedPreferences("xzxg_message_outbox", Context.MODE_PRIVATE).getString(outgoingKey(localSessionId), "");
+        if (raw == null || raw.isEmpty()) return null;
+        try {
+            JSONObject record = new JSONObject(raw);
+            if (record.optString("client_message_id").isEmpty() || !record.has("content") || record.optJSONArray("attachments") == null) throw new IllegalStateException("消息记录不完整");
+            return record;
+        } catch (Exception error) {
+            throw new IllegalStateException("待恢复消息损坏，请保留本地数据；不能重新生成消息编号", error);
+        }
+    }
+
+    public synchronized String prepareOutgoingMessage(String localSessionId, String text, JSONArray attachments) {
+        JSONArray files = attachments == null ? new JSONArray() : attachments;
+        JSONObject pending = pendingOutgoingMessage(localSessionId);
+        if (pending != null) {
+            if (!pending.optString("content").equals(text) || !pending.optJSONArray("attachments").toString().equals(files.toString())) {
+                throw new IllegalStateException("上一条消息尚未确认，请输入 /retry 恢复原消息；不能换编号重发");
+            }
+            return pending.optString("client_message_id");
+        }
+        String id = "android_" + UUID.randomUUID().toString();
+        try {
+            JSONObject record = new JSONObject();
+            record.put("client_message_id", id);
+            record.put("content", text);
+            record.put("attachments", files);
+            if (!appContext.getSharedPreferences("xzxg_message_outbox", Context.MODE_PRIVATE).edit().putString(outgoingKey(localSessionId), record.toString()).commit()) throw new IllegalStateException("消息编号保存失败");
+        } catch (Exception error) {
+            throw new IllegalStateException("消息编号未保存，已停止发送", error);
+        }
+        return id;
+    }
+
+    public synchronized void completeOutgoingMessage(String localSessionId, String clientMessageId) {
+        JSONObject pending = pendingOutgoingMessage(localSessionId);
+        if (pending != null && pending.optString("client_message_id").equals(clientMessageId)) {
+            if (!appContext.getSharedPreferences("xzxg_message_outbox", Context.MODE_PRIVATE).edit().remove(outgoingKey(localSessionId)).commit()) throw new IllegalStateException("结果已收到但本地确认失败；请用 /retry 恢复原编号");
+        }
+    }
+
+    // Cursor and the events needed to reconstruct the UI survive together.
+    // Never persist a cursor without the corresponding successfully applied event.
+    public synchronized void checkpointOutgoingEvent(String localSessionId, String clientMessageId, JSONObject event) throws Exception {
+        JSONObject record = pendingOutgoingMessage(localSessionId);
+        if (record == null || !clientMessageId.equals(record.optString("client_message_id"))) throw new IllegalStateException("消息恢复记录已变更");
+        JSONArray events = record.optJSONArray("events");
+        if (events == null || "snapshot".equals(event.optString("type"))) events = new JSONArray();
+        events.put(event);
+        record.put("events", events);
+        record.put("run_id", event.optString("run_id", record.optString("run_id")));
+        record.put("last_seq", event.optLong("seq", record.optLong("last_seq")));
+        saveOutgoingRecord(localSessionId, record);
+    }
+
+    public synchronized void cancelOutgoingMessage(String localSessionId, String clientMessageId) throws Exception {
+        JSONObject record = pendingOutgoingMessage(localSessionId);
+        if (record != null && clientMessageId.equals(record.optString("client_message_id"))) {
+            record.put("canceled", true);
+            saveOutgoingRecord(localSessionId, record);
+        }
+    }
+
+    private void saveOutgoingRecord(String localSessionId, JSONObject record) {
+        if (!appContext.getSharedPreferences("xzxg_message_outbox", Context.MODE_PRIVATE).edit().putString(outgoingKey(localSessionId), record.toString()).commit()) throw new IllegalStateException("恢复游标保存失败，已停止自动接收");
+    }
+
+    public void removeOutgoingDraft(String clientMessageId) {
+        getWritableDatabase().delete("messages", "local_message_id = ?", new String[]{"assistant_draft_" + clientMessageId});
     }
 
     public void ensureSession(String localSessionId, String title) {

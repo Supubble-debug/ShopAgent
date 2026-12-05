@@ -4,9 +4,6 @@ import android.content.ContentResolver;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
-import android.view.View;
-import android.widget.LinearLayout;
-import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -114,12 +111,5 @@ public class ChatAttachmentController {
             this.type = type;
             this.size = size;
         }
-    }
-
-    public static class UploadingMessageViewState {
-        public LinearLayout container;
-        public TextView statusText;
-        public final List<View> attachmentViews = new ArrayList<>();
-        public boolean failed;
     }
 }

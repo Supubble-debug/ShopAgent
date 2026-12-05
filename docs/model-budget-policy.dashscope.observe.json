@@ -1,0 +1,123 @@
+{
+  "mode": "observe",
+  "default": {
+    "output_reserve": 4096,
+    "safety_margin": 1024
+  },
+  "roles": {
+    "planner_route": {
+      "output_reserve": 512,
+      "safety_margin": 1024
+    },
+    "planner_guide_intent": {
+      "output_reserve": 768,
+      "safety_margin": 1024
+    },
+    "planner_non_guide_intent": {
+      "output_reserve": 768,
+      "safety_margin": 1024
+    },
+    "need_summary": {
+      "output_reserve": 256,
+      "safety_margin": 1024
+    },
+    "memory_retrieval": {
+      "output_reserve": 1024,
+      "safety_margin": 1024
+    },
+    "memory_summary": {
+      "output_reserve": 512,
+      "safety_margin": 1024
+    },
+    "followups": {
+      "output_reserve": 256,
+      "safety_margin": 1024
+    },
+    "product_filter": {
+      "output_reserve": 1024,
+      "safety_margin": 1024
+    },
+    "guide_suggestions": {
+      "output_reserve": 512,
+      "safety_margin": 1024
+    },
+    "react_guide": {
+      "output_reserve": 4096,
+      "safety_margin": 1024
+    },
+    "react_non_guide": {
+      "output_reserve": 4096,
+      "safety_margin": 1024
+    },
+    "react_tool_intent": {
+      "output_reserve": 2048,
+      "safety_margin": 1024
+    }
+  },
+  "capabilities": [
+    {
+      "endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+      "model": "qwen3.5-flash",
+      "thinking": false,
+      "window": {
+        "tokens": 1000000,
+        "source": "https://help.aliyun.com/en/model-studio/qwen3-5-flash#context-limits"
+      },
+      "input": {
+        "tokens": 991808,
+        "source": "https://help.aliyun.com/en/model-studio/qwen3-5-flash#context-limits"
+      },
+      "output": {
+        "tokens": 65536,
+        "source": "https://help.aliyun.com/en/model-studio/qwen3-5-flash#context-limits"
+      },
+      "output_parameter": "max_tokens",
+      "parameter_source": "https://help.aliyun.com/en/model-studio/compatibility-of-openai-with-dashscope",
+      "verified_at": "2026-11-03",
+      "stream_usage_source": "https://help.aliyun.com/en/model-studio/compatibility-of-openai-with-dashscope"
+    },
+    {
+      "endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+      "model": "qwen3.7-plus",
+      "thinking": false,
+      "window": {
+        "tokens": 1000000,
+        "source": "https://help.aliyun.com/en/model-studio/qwen3-7-plus#context-limits"
+      },
+      "input": {
+        "tokens": 991808,
+        "source": "https://help.aliyun.com/en/model-studio/qwen3-7-plus#context-limits"
+      },
+      "output": {
+        "tokens": 131072,
+        "source": "https://help.aliyun.com/en/model-studio/qwen3-7-plus#context-limits"
+      },
+      "output_parameter": "max_tokens",
+      "parameter_source": "https://help.aliyun.com/en/model-studio/compatibility-of-openai-with-dashscope",
+      "verified_at": "2026-11-03",
+      "stream_usage_source": "https://help.aliyun.com/en/model-studio/compatibility-of-openai-with-dashscope"
+    },
+    {
+      "endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+      "model": "qwen3.8-flash",
+      "thinking": false,
+      "window": {
+        "tokens": 1000000,
+        "source": "https://help.aliyun.com/en/model-studio/qwen3-8-flash#context-limits"
+      },
+      "input": {
+        "tokens": 991808,
+        "source": "https://help.aliyun.com/en/model-studio/qwen3-8-flash#context-limits"
+      },
+      "output": {
+        "tokens": 131072,
+        "source": "https://help.aliyun.com/en/model-studio/qwen3-8-flash#context-limits"
+      },
+      "output_parameter": "max_tokens",
+      "parameter_source": "https://help.aliyun.com/en/model-studio/compatibility-of-openai-with-dashscope",
+      "verified_at": "2026-11-03",
+      "stream_usage_source": "https://help.aliyun.com/en/model-studio/compatibility-of-openai-with-dashscope"
+    }
+  ],
+  "request_stream_usage": false
+}

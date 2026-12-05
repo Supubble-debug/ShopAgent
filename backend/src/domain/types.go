@@ -87,32 +87,35 @@ type UserMessageWithRuns struct {
 }
 
 type ConversationRecord struct {
-	RunID       string        `json:"run_id"`
-	SessionID   string        `json:"session_id"`
-	MessageID   string        `json:"message_id"`
-	AccountID   string        `json:"account_id,omitempty"`
-	UserQuery   string        `json:"user_query"`
-	FinalAnswer string        `json:"final_answer"`
-	ProductIDs  []string      `json:"product_ids,omitempty"`
-	ProductRefs []ProductCard `json:"product_refs,omitempty"`
-	CreatedAt   time.Time     `json:"created_at"`
-	UpdatedAt   time.Time     `json:"updated_at"`
+	SourceMessageAt time.Time                  `json:"-"`
+	ToolEvidence    []ConversationToolEvidence `json:"tool_evidence,omitempty"`
+	RunID           string                     `json:"run_id"`
+	SessionID       string                     `json:"session_id"`
+	MessageID       string                     `json:"message_id"`
+	AccountID       string                     `json:"account_id,omitempty"`
+	UserQuery       string                     `json:"user_query"`
+	FinalAnswer     string                     `json:"final_answer"`
+	ProductIDs      []string                   `json:"product_ids,omitempty"`
+	ProductRefs     []ProductCard              `json:"product_refs,omitempty"`
+	CreatedAt       time.Time                  `json:"created_at"`
+	UpdatedAt       time.Time                  `json:"updated_at"`
 }
 
 type AgentRun struct {
-	RunID      string         `json:"run_id"`
-	SessionID  string         `json:"session_id"`
-	MessageID  string         `json:"message_id"`
-	AccountID  string         `json:"account_id,omitempty"`
-	Status     RunStatus      `json:"status"`
-	TraceID    string         `json:"trace_id"`
-	QueryTitle string         `json:"query_title,omitempty"`
-	CreatedAt  time.Time      `json:"created_at"`
-	UpdatedAt  time.Time      `json:"updated_at"`
-	Content    string         `json:"content"`
-	Blocks     []AgentBlock   `json:"blocks,omitempty"`
-	Followups  []string       `json:"followups,omitempty"`
-	Segments   []AgentSegment `json:"segments,omitempty"`
+	Generation *GenerationSummary `json:"generation"`
+	RunID      string             `json:"run_id"`
+	SessionID  string             `json:"session_id"`
+	MessageID  string             `json:"message_id"`
+	AccountID  string             `json:"account_id,omitempty"`
+	Status     RunStatus          `json:"status"`
+	TraceID    string             `json:"trace_id"`
+	QueryTitle string             `json:"query_title,omitempty"`
+	CreatedAt  time.Time          `json:"created_at"`
+	UpdatedAt  time.Time          `json:"updated_at"`
+	Content    string             `json:"content"`
+	Blocks     []AgentBlock       `json:"blocks,omitempty"`
+	Followups  []string           `json:"followups,omitempty"`
+	Segments   []AgentSegment     `json:"segments,omitempty"`
 }
 
 type AgentSegment struct {
@@ -326,21 +329,26 @@ type ProductDetail struct {
 }
 
 type ProductUpsertInput struct {
-	ProductID       string   `json:"product_id,omitempty"`
-	MerchantID      string   `json:"merchant_id"`
-	Name            string   `json:"name"`
-	Brand           string   `json:"brand"`
-	CategoryID      string   `json:"category_id"`
-	ImageURL        string   `json:"image_url"`
-	Price           string   `json:"price"`
-	MarketPrice     string   `json:"market_price"`
-	StockQuantity   int      `json:"stock_quantity"`
-	StockStatus     string   `json:"stock_status"`
-	Tags            []string `json:"tags"`
-	SellingPoints   []string `json:"selling_points"`
-	RecommendReason string   `json:"recommend_reason"`
-	RiskNotes       []string `json:"risk_notes"`
-	Description     string   `json:"description"`
+	// nil means omitted; a pointer to an empty slice explicitly clears the field.
+	Attributes      *[]ProductAttribute `json:"attributes,omitempty"`
+	SuitableFor     *[]string           `json:"suitable_for,omitempty"`
+	NotSuitableFor  *[]string           `json:"not_suitable_for,omitempty"`
+	DocumentIDs     []string            `json:"document_ids,omitempty"`
+	ProductID       string              `json:"product_id,omitempty"`
+	MerchantID      string              `json:"merchant_id"`
+	Name            string              `json:"name"`
+	Brand           string              `json:"brand"`
+	CategoryID      string              `json:"category_id"`
+	ImageURL        string              `json:"image_url"`
+	Price           string              `json:"price"`
+	MarketPrice     string              `json:"market_price"`
+	StockQuantity   int                 `json:"stock_quantity"`
+	StockStatus     string              `json:"stock_status"`
+	Tags            []string            `json:"tags"`
+	SellingPoints   []string            `json:"selling_points"`
+	RecommendReason string              `json:"recommend_reason"`
+	RiskNotes       []string            `json:"risk_notes"`
+	Description     string              `json:"description"`
 }
 
 type ProductSKU struct {
@@ -354,6 +362,7 @@ type ProductSKU struct {
 }
 
 type CartItem struct {
+	CategoryID   string `json:"categoryId,omitempty"`
 	CartItemID   string `json:"cartItemId"`
 	ProductID    string `json:"productId"`
 	SkuID        string `json:"skuId,omitempty"`
@@ -375,8 +384,9 @@ type CartSummary struct {
 }
 
 type Cart struct {
-	Items   []CartItem  `json:"items"`
-	Summary CartSummary `json:"summary"`
+	Savings *CartSavings `json:"savings,omitempty"`
+	Items   []CartItem   `json:"items"`
+	Summary CartSummary  `json:"summary"`
 }
 
 type DiscountLine struct {
@@ -388,10 +398,23 @@ type DiscountLine struct {
 }
 
 type DiscountPreview struct {
+	Status         string         `json:"status,omitempty"`
 	TotalAmount    string         `json:"total_amount"`
 	DiscountAmount string         `json:"discount_amount"`
 	PayAmount      string         `json:"pay_amount"`
 	Lines          []DiscountLine `json:"lines"`
+}
+
+type CouponOffer struct {
+	Coupon           Coupon `json:"coupon"`
+	AdditionalSaving string `json:"additional_saving"`
+}
+
+type CartSavings struct {
+	Status    string          `json:"status"`
+	Message   string          `json:"message,omitempty"`
+	Preview   DiscountPreview `json:"preview"`
+	Claimable []CouponOffer   `json:"claimable"`
 }
 
 type OrderItem struct {
@@ -407,23 +430,24 @@ type OrderItem struct {
 }
 
 type Order struct {
-	OrderID           string      `json:"order_id"`
-	OrderNo           string      `json:"order_no"`
-	AccountID         string      `json:"account_id"`
-	MerchantID        string      `json:"merchant_id"`
-	MerchantName      string      `json:"merchant_name"`
-	Status            string      `json:"status"`
-	TotalAmount       string      `json:"total_amount"`
-	DiscountAmount    string      `json:"discount_amount"`
-	PayAmount         string      `json:"pay_amount"`
-	PaymentDeadlineAt time.Time   `json:"payment_deadline_at,omitempty"`
-	PaidAt            time.Time   `json:"paid_at,omitempty"`
-	ClosedAt          time.Time   `json:"closed_at,omitempty"`
-	CompletedAt       time.Time   `json:"completed_at,omitempty"`
-	CancelReason      string      `json:"cancel_reason,omitempty"`
-	Items             []OrderItem `json:"items"`
-	CreatedAt         time.Time   `json:"created_at"`
-	UpdatedAt         time.Time   `json:"updated_at"`
+	DiscountLines     []DiscountLine `json:"discount_lines,omitempty"`
+	OrderID           string         `json:"order_id"`
+	OrderNo           string         `json:"order_no"`
+	AccountID         string         `json:"account_id"`
+	MerchantID        string         `json:"merchant_id"`
+	MerchantName      string         `json:"merchant_name"`
+	Status            string         `json:"status"`
+	TotalAmount       string         `json:"total_amount"`
+	DiscountAmount    string         `json:"discount_amount"`
+	PayAmount         string         `json:"pay_amount"`
+	PaymentDeadlineAt time.Time      `json:"payment_deadline_at,omitempty"`
+	PaidAt            time.Time      `json:"paid_at,omitempty"`
+	ClosedAt          time.Time      `json:"closed_at,omitempty"`
+	CompletedAt       time.Time      `json:"completed_at,omitempty"`
+	CancelReason      string         `json:"cancel_reason,omitempty"`
+	Items             []OrderItem    `json:"items"`
+	CreatedAt         time.Time      `json:"created_at"`
+	UpdatedAt         time.Time      `json:"updated_at"`
 }
 
 type Payment struct {
@@ -528,26 +552,65 @@ type ProductReviewInput struct {
 	Tags    []string `json:"tags"`
 }
 
+// RetrievalResult separates execution health from evidence sufficiency (not assessed here).
+type RetrievalChannel struct {
+	Status string `json:"status"`
+	Code   string `json:"code,omitempty"`
+	Count  int    `json:"count"`
+}
+type DocumentScope struct {
+	ReadableChunks int      `json:"readable_chunks"`
+	Title          string   `json:"title,omitempty"`
+	DocumentID     string   `json:"document_id,omitempty"`
+	Status         string   `json:"status"`
+	Candidates     []string `json:"candidate_document_ids,omitempty"`
+}
+type RetrievalResult struct {
+	Coverage        *KnowledgeCoverage          `json:"coverage,omitempty"`
+	DocumentScope   *DocumentScope              `json:"document_scope,omitempty"`
+	Items           []Citation                  `json:"items"`
+	ExecutionStatus string                      `json:"execution_status"`
+	EvidenceStatus  string                      `json:"evidence_status"`
+	Channels        map[string]RetrievalChannel `json:"channels"`
+}
+
 type Citation struct {
-	ChunkID string `json:"chunkId"`
-	Title   string `json:"title"`
-	Snippet string `json:"snippet"`
-	Source  string `json:"source,omitempty"`
+	EvidencePath  string  `json:"evidence_path,omitempty"`
+	Applicability string  `json:"applicability,omitempty"`
+	EvidenceKind  string  `json:"evidence_kind,omitempty"`
+	Authority     string  `json:"authority,omitempty"`
+	Content       string  `json:"content,omitempty"`
+	ContentOrigin string  `json:"content_origin,omitempty"`
+	DocumentID    string  `json:"document_id,omitempty"`
+	ChunkIndex    int     `json:"chunk_index"`
+	Truncated     bool    `json:"truncated,omitempty"`
+	OriginalChars int     `json:"original_chars,omitempty"`
+	Score         float64 `json:"score,omitempty"`
+	ChunkID       string  `json:"chunkId"`
+	Title         string  `json:"title"`
+	Snippet       string  `json:"snippet"`
+	Source        string  `json:"source,omitempty"`
 }
 
 type KnowledgeDocument struct {
-	DocumentID  string    `json:"document_id"`
-	MerchantID  string    `json:"merchant_id"`
-	Title       string    `json:"title"`
-	DocType     string    `json:"doc_type"`
-	Status      string    `json:"status"`
-	ChunkCount  int       `json:"chunk_count"`
-	SourceURL   string    `json:"source_url,omitempty"`
-	ContentHash string    `json:"content_hash,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	ProductID     string     `json:"product_id,omitempty"`
+	ProductName   string     `json:"product_name,omitempty"`
+	ProductStatus string     `json:"product_status,omitempty"`
+	Content       string     `json:"content,omitempty"`
+	Chunks        []Citation `json:"chunks,omitempty"`
+	DocumentID    string     `json:"document_id"`
+	MerchantID    string     `json:"merchant_id"`
+	Title         string     `json:"title"`
+	DocType       string     `json:"doc_type"`
+	Status        string     `json:"status"`
+	ChunkCount    int        `json:"chunk_count"`
+	SourceURL     string     `json:"source_url,omitempty"`
+	ContentHash   string     `json:"content_hash,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
 }
 
 type KnowledgeDocumentInput struct {
+	ProductID    string         `json:"product_id,omitempty"`
 	MerchantID   string         `json:"merchant_id"`
 	Title        string         `json:"title"`
 	DocType      string         `json:"doc_type"`
@@ -601,18 +664,22 @@ type ComparisonRow struct {
 }
 
 type SSEEvent struct {
-	Type          string       `json:"type"`
-	RunID         string       `json:"run_id,omitempty"`
-	SessionID     string       `json:"session_id,omitempty"`
-	UserMessageID string       `json:"user_message_id,omitempty"`
-	TraceID       string       `json:"trace_id,omitempty"`
-	Stage         string       `json:"stage,omitempty"`
-	Text          string       `json:"text,omitempty"`
-	Delta         string       `json:"delta,omitempty"`
-	Block         *AgentBlock  `json:"block,omitempty"`
-	Part          *AgentBlock  `json:"part,omitempty"`
-	Step          *ThoughtStep `json:"step,omitempty"`
-	Questions     []string     `json:"questions,omitempty"`
-	Code          string       `json:"code,omitempty"`
-	Message       string       `json:"message,omitempty"`
+	Seq           int64              `json:"seq,omitempty"`
+	Snapshot      *AgentRun          `json:"snapshot,omitempty"`
+	Generation    *GenerationSummary `json:"generation,omitempty"`
+	RunStatus     RunStatus          `json:"run_status,omitempty"`
+	Type          string             `json:"type"`
+	RunID         string             `json:"run_id,omitempty"`
+	SessionID     string             `json:"session_id,omitempty"`
+	UserMessageID string             `json:"user_message_id,omitempty"`
+	TraceID       string             `json:"trace_id,omitempty"`
+	Stage         string             `json:"stage,omitempty"`
+	Text          string             `json:"text,omitempty"`
+	Delta         string             `json:"delta,omitempty"`
+	Block         *AgentBlock        `json:"block,omitempty"`
+	Part          *AgentBlock        `json:"part,omitempty"`
+	Step          *ThoughtStep       `json:"step,omitempty"`
+	Questions     []string           `json:"questions,omitempty"`
+	Code          string             `json:"code,omitempty"`
+	Message       string             `json:"message,omitempty"`
 }

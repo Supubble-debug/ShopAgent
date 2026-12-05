@@ -8,10 +8,22 @@ import (
 	"github.com/LYP-leo/xzxg-shop/backend/src/rag"
 )
 
-// Store 是后端业务层唯一依赖的数据访问边界。
-// HTTP handler 和 Agent runtime 都只面向这个接口，避免直接绑定 MySQL 细节。
+// Store is the complete backend data access contract. Optional capabilities
+// are declared separately so existing Store implementations remain valid.
 type Store interface {
-	// 账号与鉴权。
+	AccountStore
+	SessionRunStore
+	AgentPromptStore
+	ProductCatalogReader
+	ProductCatalogAdminStore
+	CartOrderStore
+	MarketingReviewStore
+	KnowledgeStore
+	FileStore
+}
+
+// AccountStore manages accounts, credentials and auth tokens.
+type AccountStore interface {
 	GetAccount(ctx context.Context, accountID string) (domain.Account, bool)
 	GetAccountByUsername(ctx context.Context, username string) (domain.Account, string, bool)
 	GetAccountByToken(ctx context.Context, token string) (domain.Account, bool)
@@ -26,8 +38,10 @@ type Store interface {
 	DeleteAuthToken(ctx context.Context, token string) bool
 	DeleteAuthTokensByAccount(ctx context.Context, accountID string) bool
 	DeleteAccount(ctx context.Context, accountID string) bool
+}
 
-	// Agent 会话、消息、run 和 trace。
+// SessionRunStore persists conversations, agent runs, output and traces.
+type SessionRunStore interface {
 	ListUserSessions(ctx context.Context, accountID string) []domain.ChatSession
 	SearchUserSessions(ctx context.Context, accountID string, keyword string, page int, pageSize int) ([]domain.ChatSession, int)
 	CreateSession(ctx context.Context, accountID string, title string) (domain.ChatSession, error)
@@ -38,7 +52,15 @@ type Store interface {
 	DeleteSession(ctx context.Context, accountID string, sessionID string) bool
 	CreateUserMessage(ctx context.Context, input domain.UserMessage) (domain.UserMessage, bool, error)
 	CreateRun(ctx context.Context, accountID string, sessionID string, messageID string) (domain.AgentRun, bool, error)
+	CreateTextRun(ctx context.Context, accountID, sessionID, messageID string) (domain.AgentRun, bool, error)
+	CommitRunOutput(ctx context.Context, snapshot domain.AgentRun, events []domain.SSEEvent, terminal bool) error
+	ReadRunOutput(ctx context.Context, accountID, runID string, after int64) (domain.RunOutput, error)
+	CancelTextRun(ctx context.Context, accountID, runID string) (domain.AgentRun, error)
+	MaintainRunOutput(ctx context.Context) error
 	UpdateRunStatus(ctx context.Context, accountID string, runID string, status domain.RunStatus) (domain.AgentRun, bool)
+	GetAgentRun(ctx context.Context, accountID, runID string) (domain.AgentRun, bool)
+	UpdateRunDelivery(ctx context.Context, accountID, runID, delivery string) error
+	FinalizeRun(ctx context.Context, accountID string, runID string, status domain.RunStatus, content, blocks, followups, segments string, generation domain.GenerationSummary) (domain.AgentRun, error)
 	UpdateRunResult(ctx context.Context, accountID string, runID string, content string, blocksJSON string, followupsJSON string, segmentsJSON string) bool
 	ListRecentConversationRecords(ctx context.Context, accountID string, sessionID string, since time.Time, limit int) []domain.ConversationRecord
 	IsRunCanceled(ctx context.Context, runID string) bool
@@ -47,33 +69,51 @@ type Store interface {
 	ListAgentTraceByRun(ctx context.Context, runID string) []domain.AgentTraceEvent
 	ListRecentAgentRuns(ctx context.Context, limit int) []domain.AgentRun
 	ListAgentRunsPage(ctx context.Context, page int, pageSize int) ([]domain.AgentRun, int)
+}
+
+// AgentPromptStore manages prompt versions and publication.
+type AgentPromptStore interface {
 	ListAgentPromptsPage(ctx context.Context, page int, pageSize int) ([]domain.AgentPrompt, int)
 	SeedAgentPrompts(ctx context.Context, defaults []domain.AgentPromptInput) error
 	GetActiveAgentPrompt(ctx context.Context, promptKey string) (domain.AgentPrompt, bool)
 	SaveAgentPromptDraft(ctx context.Context, input domain.AgentPromptInput) (domain.AgentPrompt, error)
 	PublishAgentPrompt(ctx context.Context, promptKey string, publishedBy string, publishTarget string) (domain.AgentPrompt, domain.AgentPromptPublishRecord, error)
 	ListAgentPromptPublishRecords(ctx context.Context, promptKey string, limit int) []domain.AgentPromptPublishRecord
+}
 
-	// 商品、类目、商家和 SKU。
+// ProductCatalogReader provides the base catalog, merchant and SKU reads.
+type ProductCatalogReader interface {
 	SearchProducts(ctx context.Context, query string) []domain.ProductCard
 	SearchProductsLimit(ctx context.Context, query string, vectorLimit int) []domain.ProductCard
 	ListCategories(ctx context.Context) []domain.Category
 	ListMerchants(ctx context.Context) []domain.Merchant
 	ListMerchantsPage(ctx context.Context, page int, pageSize int) ([]domain.Merchant, int)
-	ListAllMerchantsPage(ctx context.Context, page int, pageSize int) ([]domain.Merchant, int)
-	UpdateMerchantStatus(ctx context.Context, merchantID string, status string) (domain.Merchant, bool)
 	ListProducts(ctx context.Context, keyword string, categoryID string) []domain.ProductCard
 	ListProductsPage(ctx context.Context, keyword string, categoryID string, page int, pageSize int) ([]domain.ProductCard, int)
-	ListAllProducts(ctx context.Context) []domain.ProductCard
-	ListAllProductsPage(ctx context.Context, page int, pageSize int) ([]domain.ProductCard, int)
 	GetProduct(ctx context.Context, productID string) (domain.ProductDetail, bool)
 	SearchProductsByImageVector(ctx context.Context, vector []float32, limit int) ([]domain.ProductCard, error)
+	ListProductSKUs(ctx context.Context, productID string) []domain.ProductSKU
+}
+
+// ProductCatalogAdminStore manages catalog and merchant operations.
+type ProductCatalogAdminStore interface {
+	ListAllMerchantsPage(ctx context.Context, page int, pageSize int) ([]domain.Merchant, int)
+	UpdateMerchantStatus(ctx context.Context, merchantID string, status string) (domain.Merchant, bool)
+	ListAllProducts(ctx context.Context) []domain.ProductCard
+	ListAllProductsPage(ctx context.Context, page int, pageSize int) ([]domain.ProductCard, int)
 	CreateProduct(ctx context.Context, input domain.ProductUpsertInput) (domain.ProductDetail, error)
 	UpdateProduct(ctx context.Context, productID string, input domain.ProductUpsertInput) (domain.ProductDetail, bool)
 	UpdateProductStatus(ctx context.Context, merchantID string, productID string, status string) (domain.ProductDetail, bool)
-	ListProductSKUs(ctx context.Context, productID string) []domain.ProductSKU
+	ListMerchantProducts(ctx context.Context, merchantID, keyword string) ([]domain.ProductDetail, error)
+	UpdateMerchantProduct(ctx context.Context, productID string, input domain.ProductUpsertInput) (domain.ProductDetail, error)
+}
 
-	// 购物车、订单和虚拟支付。
+// CartOrderStore owns carts, orders, payment and tool operations.
+type CartOrderStore interface {
+	PlanCartUpdates(ctx context.Context, accountID, runID, cartItemID, mode string) (domain.ToolActionPlan, error)
+	PrepareActionOperation(ctx context.Context, accountID, runID, actionRef string, request domain.ToolWriteRequest) (domain.ToolOperation, error)
+	PrepareToolOperation(ctx context.Context, accountID, runID, operationID string, request domain.ToolWriteRequest) (domain.ToolOperation, error)
+	ExecuteToolOperation(ctx context.Context, operation domain.ToolOperation) (domain.ToolOperationResult, error)
 	GetCart(ctx context.Context, accountID string) domain.Cart
 	AddCartItem(ctx context.Context, accountID string, productID string, skuID string, quantity int) (domain.Cart, bool)
 	UpdateCartItem(ctx context.Context, accountID string, cartItemID string, quantity *int, selected *bool) (domain.Cart, bool)
@@ -92,8 +132,10 @@ type Store interface {
 	ListAllOrders(ctx context.Context) []domain.Order
 	ListAllOrdersPage(ctx context.Context, page int, pageSize int) ([]domain.Order, int)
 	UpdateOrderStatus(ctx context.Context, merchantID string, orderID string, status string) (domain.Order, bool)
+}
 
-	// 促销、优惠券和评价。
+// MarketingReviewStore manages promotions, coupons and product reviews.
+type MarketingReviewStore interface {
 	ListPromotions(ctx context.Context, merchantID string) []domain.PromotionRule
 	ListPromotionsPage(ctx context.Context, merchantID string, page int, pageSize int) ([]domain.PromotionRule, int)
 	CreatePromotion(ctx context.Context, input domain.PromotionRuleInput) (domain.PromotionRule, error)
@@ -112,18 +154,27 @@ type Store interface {
 	ListAllReviews(ctx context.Context) []domain.ProductReview
 	ListAllReviewsPage(ctx context.Context, page int, pageSize int) ([]domain.ProductReview, int)
 	UpdateReviewStatus(ctx context.Context, reviewID string, status string) (domain.ProductReview, bool)
+}
 
-	// RAG 知识库。
+// KnowledgeStore provides retrieval and knowledge document management.
+type KnowledgeStore interface {
 	VectorIndexStatus(ctx context.Context) domain.VectorIndexStatus
-	SearchKnowledge(ctx context.Context, query string) []domain.Citation
-	SearchKnowledgeByPlan(ctx context.Context, plan rag.RetrievalPlan) []domain.Citation
+	SearchKnowledge(ctx context.Context, query string) (domain.RetrievalResult, error)
+	SearchKnowledgeByPlan(ctx context.Context, plan rag.RetrievalPlan) (domain.RetrievalResult, error)
 	ListMerchantDocuments(ctx context.Context, merchantID string) []domain.KnowledgeDocument
 	ListMerchantDocumentsPage(ctx context.Context, merchantID string, page int, pageSize int) ([]domain.KnowledgeDocument, int)
 	ListAllDocuments(ctx context.Context) []domain.KnowledgeDocument
 	ListAllDocumentsPage(ctx context.Context, page int, pageSize int) ([]domain.KnowledgeDocument, int)
+	MerchantDocuments(ctx context.Context, merchantID, productID string) ([]domain.KnowledgeDocument, error)
+	MerchantDocument(ctx context.Context, merchantID, documentID string) (domain.KnowledgeDocument, error)
+	BindDocument(ctx context.Context, merchantID, documentID, productID string, expected *string) (domain.KnowledgeDocument, error)
 	CreateMerchantDocument(ctx context.Context, input domain.KnowledgeDocumentInput) (domain.KnowledgeDocument, error)
+}
 
-	// 文件与对象存储。
+// FileStore stores and retrieves file metadata.
+type FileStore interface {
 	CreateStoredFile(ctx context.Context, input domain.StoredFileInput) (domain.StoredFile, error)
 	GetStoredFile(ctx context.Context, fileID string) (domain.StoredFile, bool)
 }
+
+var _ Store = (*MySQLStore)(nil)

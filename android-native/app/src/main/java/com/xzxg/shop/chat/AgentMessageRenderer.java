@@ -16,7 +16,6 @@ import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 
 import org.json.JSONArray;
@@ -144,7 +143,7 @@ public class AgentMessageRenderer {
         for (int i = 0; i < orders.length(); i++) {
             JSONObject order = orders.optJSONObject(i);
             if (order != null) {
-                card.addView(muted(order.optString("merchant_name", "商家") + " · ¥" + order.optString("total_amount", "0") + " · " + statusText(order.optString("status", ""))));
+                card.addView(muted(order.optString("merchant_name", "商家") + " · 应付 ¥" + order.optString("pay_amount", order.optString("total_amount", "0")) + " · " + statusText(order.optString("status", ""))));
             }
         }
         return card;
@@ -177,10 +176,20 @@ public class AgentMessageRenderer {
     }
 
     public View couponListCard(JSONObject block) {
-        return couponListCard(serviceItems(block, "coupons"));
+        return couponListCard(block, null);
+    }
+
+    public View couponListCard(JSONObject block, FollowupListener listener) {
+        LinearLayout card = (LinearLayout) couponListCard(serviceItems(block, "coupons"), listener);
+        if (block != null && !block.optString("message").isEmpty()) card.addView(muted(block.optString("message")));
+        return card;
     }
 
     public View couponListCard(JSONArray coupons) {
+        return couponListCard(coupons, null);
+    }
+
+    public View couponListCard(JSONArray coupons, FollowupListener listener) {
         LinearLayout card = panel();
         card.addView(strong("优惠券"));
         if (coupons == null || coupons.length() == 0) {
@@ -191,6 +200,13 @@ public class AgentMessageRenderer {
             JSONObject coupon = coupons.optJSONObject(i);
             if (coupon != null) {
                 card.addView(muted(coupon.optString("name", "优惠券") + " · 满 " + coupon.optString("threshold_amount", "0") + " 减 " + coupon.optString("discount_amount", "0")));
+                if (coupon.optBoolean("claimable", false)) {
+                    card.addView(muted("领取后预计再省 ¥" + coupon.optString("additional_saving", "0")));
+                    TextView claim = strong("领取这张券");
+                    String couponId = coupon.optString("coupon_id", "");
+                    claim.setOnClickListener(v -> { if (listener != null && !couponId.isEmpty()) listener.onFollowupSelected("帮我领取优惠券 " + couponId); });
+                    card.addView(claim);
+                }
             }
         }
         return card;
@@ -365,50 +381,6 @@ public class AgentMessageRenderer {
         return wrap;
     }
 
-    public void collectHistoricalThinkingSegment(JSONArray thoughts, JSONObject segment) {
-        if (thoughts == null || segment == null) {
-            return;
-        }
-        JSONObject thought = segment.optJSONObject("thought");
-        if (thought != null) {
-            thoughts.put(thought);
-            return;
-        }
-        JSONObject thinking = segment.optJSONObject("thinking");
-        if (thinking == null) {
-            return;
-        }
-        JSONArray stages = thinking.optJSONArray("stages");
-        if (stages == null) {
-            return;
-        }
-        for (int i = 0; i < stages.length(); i++) {
-            JSONObject item = stages.optJSONObject(i);
-            if (item == null) {
-                continue;
-            }
-            try {
-                JSONObject converted = new JSONObject();
-                String stage = item.optString("stage", "");
-                converted.put("id", stage);
-                converted.put("title", thinkingStageTitle(thinkingStageKey(stage), item.optString("title", "")));
-                converted.put("status", normalizedHistoricalThinkingStatus(item.optString("status", "done")));
-                converted.put("summary", historicalThinkingSummary(item));
-                converted.put("order", historicalThinkingOrder(stage, i + 1));
-                thoughts.put(converted);
-            } catch (Exception ignored) {
-            }
-        }
-    }
-
-    public JSONArray flushHistoricalThinkingPanel(LinearLayout parent, JSONArray thoughts, ScrollView scrollView) {
-        if (parent == null || thoughts == null || thoughts.length() == 0) {
-            return new JSONArray();
-        }
-        renderHistoricalThinkingPanel(parent, thoughts, scrollView);
-        return new JSONArray();
-    }
-
     public void renderHistoricalTextSegment(LinearLayout bubble, String text) {
         if (bubble == null || text == null || text.trim().isEmpty()) {
             return;
@@ -441,96 +413,10 @@ public class AgentMessageRenderer {
         }
     }
 
-    private void renderHistoricalThinkingPanel(LinearLayout parent, JSONArray thoughts, ScrollView scrollView) {
-        LinearLayout panel = new LinearLayout(context);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(4), dp(6), dp(4), dp(6));
-        panel.setBackgroundColor(Color.TRANSPARENT);
-        int bubbleWidth = (int) (context.getResources().getDisplayMetrics().widthPixels * 0.82f);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(bubbleWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.gravity = Gravity.LEFT;
-        params.setMargins(0, dp(4), 0, dp(8));
-
-        TextView title = new TextView(context);
-        title.setTextSize(15);
-        title.setTypeface(Typeface.DEFAULT);
-        title.setTextColor(Color.rgb(156, 163, 175));
-        panel.addView(title, new LinearLayout.LayoutParams(-1, -2));
-
-        LinearLayout list = new LinearLayout(context);
-        list.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams listParams = new LinearLayout.LayoutParams(-1, -2);
-        listParams.topMargin = dp(8);
-        panel.addView(list, listParams);
-
-        List<JSONObject> steps = sortedHistoricalThinkingSteps(thoughts);
-        final boolean[] expanded = {false};
-        final Runnable[] render = new Runnable[1];
-        render[0] = () -> {
-            String action = expanded[0] ? "收起" : "展开";
-            title.setText("✦  已完成思考  " + action);
-            list.removeAllViews();
-            list.setVisibility(expanded[0] ? View.VISIBLE : View.GONE);
-            if (!expanded[0]) {
-                return;
-            }
-            for (JSONObject step : steps) {
-                list.addView(historicalThinkingStepView(step));
-            }
-        };
-        title.setOnClickListener(v -> {
-            int beforeScrollY = scrollView == null ? 0 : scrollView.getScrollY();
-            expanded[0] = !expanded[0];
-            render[0].run();
-            if (scrollView != null) {
-                scrollView.post(() -> scrollView.setScrollY(beforeScrollY));
-            }
-        });
-        render[0].run();
-        parent.addView(panel, params);
-    }
-
     private void addHistoricalTextView(LinearLayout bubble, String markdown) {
         TextView textView = markdownRenderer == null ? new TextView(context) : markdownRenderer.markdownTextView(markdown);
         textView.setPadding(0, 0, 0, dp(6));
         bubble.addView(textView, new LinearLayout.LayoutParams(-1, -2));
-    }
-
-    private View historicalThinkingStepView(JSONObject step) {
-        LinearLayout wrap = new LinearLayout(context);
-        wrap.setOrientation(LinearLayout.HORIZONTAL);
-        wrap.setPadding(0, dp(4), 0, dp(4));
-
-        String status = normalizedHistoricalThinkingStatus(step == null ? "" : step.optString("status", "completed"));
-        TextView icon = new TextView(context);
-        icon.setText("failed".equals(status) ? "!" : "✓");
-        icon.setTextSize(16);
-        icon.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        icon.setTextColor("failed".equals(status) ? Color.rgb(220, 38, 38) : Color.rgb(143, 150, 165));
-        wrap.addView(icon, new LinearLayout.LayoutParams(dp(24), -2));
-
-        LinearLayout body = new LinearLayout(context);
-        body.setOrientation(LinearLayout.VERTICAL);
-        TextView title = new TextView(context);
-        title.setText((step == null ? "处理步骤" : step.optString("title", "处理步骤")) + ("failed".equals(status) ? "失败" : "完成"));
-        title.setTextSize(15);
-        title.setTextColor(Color.rgb(75, 85, 99));
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        body.addView(title, new LinearLayout.LayoutParams(-1, -2));
-
-        String text = step == null ? "" : step.optString("summary", step.optString("detail", ""));
-        if (!text.trim().isEmpty()) {
-            TextView summary = new TextView(context);
-            summary.setText(text.trim());
-            summary.setTextSize(14);
-            summary.setTextColor(Color.rgb(138, 145, 158));
-            summary.setLineSpacing(4, 1);
-            LinearLayout.LayoutParams summaryParams = new LinearLayout.LayoutParams(-1, -2);
-            summaryParams.topMargin = dp(5);
-            body.addView(summary, summaryParams);
-        }
-        wrap.addView(body, new LinearLayout.LayoutParams(0, -2, 1));
-        return wrap;
     }
 
     public LinearLayout embeddedProductBubble() {
@@ -617,111 +503,6 @@ public class AgentMessageRenderer {
             builder.append("\n").append(reason);
         }
         return builder.toString();
-    }
-
-    private String normalizedHistoricalThinkingStatus(String status) {
-        if (status == null || status.trim().isEmpty()) {
-            return "completed";
-        }
-        String value = status.trim();
-        if ("error".equals(value)) {
-            return "failed";
-        }
-        return value;
-    }
-
-    private List<JSONObject> sortedHistoricalThinkingSteps(JSONArray thoughts) {
-        List<JSONObject> steps = new ArrayList<>();
-        if (thoughts != null) {
-            for (int i = 0; i < thoughts.length(); i++) {
-                JSONObject step = thoughts.optJSONObject(i);
-                if (step != null) {
-                    steps.add(step);
-                }
-            }
-        }
-        steps.sort((a, b) -> {
-            int orderA = a.optInt("order", 99);
-            int orderB = b.optInt("order", 99);
-            if (orderA != orderB) {
-                return orderA - orderB;
-            }
-            return a.optString("id", "").compareTo(b.optString("id", ""));
-        });
-        return steps;
-    }
-
-    private String historicalThinkingSummary(JSONObject item) {
-        if (item == null) {
-            return "";
-        }
-        String text = item.optString("text", "");
-        if (!text.trim().isEmpty()) {
-            return text.trim();
-        }
-        JSONArray items = item.optJSONArray("items");
-        if (items == null || items.length() == 0) {
-            return item.optString("summary", item.optString("detail", "")).trim();
-        }
-        StringBuilder summary = new StringBuilder();
-        for (int i = 0; i < items.length(); i++) {
-            JSONObject child = items.optJSONObject(i);
-            if (child == null) {
-                continue;
-            }
-            String title = child.optString("title", child.optString("text", ""));
-            if (title.trim().isEmpty()) {
-                continue;
-            }
-            if (summary.length() > 0) {
-                summary.append("\n");
-            }
-            summary.append(title.trim());
-        }
-        return summary.toString();
-    }
-
-    private int historicalThinkingOrder(String id, int fallback) {
-        String key = thinkingStageKey(id);
-        if ("intent".equals(id) || "user_need".equals(key)) {
-            return 1;
-        }
-        if ("retrieve".equals(id) || "buyer_experience".equals(key)) {
-            return 2;
-        }
-        if ("answer".equals(id) || "answer_summary".equals(key)) {
-            return 3;
-        }
-        return fallback;
-    }
-
-    private String thinkingStageKey(String stage) {
-        if ("buyer_experience".equals(stage) || "answer_summary".equals(stage) || "user_need".equals(stage)) {
-            return stage;
-        }
-        if ("intent".equals(stage) || "query_rewrite".equals(stage)) {
-            return "user_need";
-        }
-        if ("retrieval".equals(stage) || "tool".equals(stage)) {
-            return "buyer_experience";
-        }
-        if ("answer".equals(stage) || "done".equals(stage)) {
-            return "answer_summary";
-        }
-        return "user_need";
-    }
-
-    private String thinkingStageTitle(String stage, String fallback) {
-        if (fallback != null && !fallback.trim().isEmpty()) {
-            return fallback.trim();
-        }
-        if ("buyer_experience".equals(stage)) {
-            return "查询买手团经验";
-        }
-        if ("answer_summary".equals(stage)) {
-            return "总结答案";
-        }
-        return "分析用户需求";
     }
 
     private String blockTitle(JSONObject block, String fallback) {

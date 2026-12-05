@@ -124,7 +124,7 @@ export function AdminDebugPage({ token }: { token: string }) {
                     <strong className="trace-run-title">{run.query_title || '未记录用户 Query'}</strong>
                     <span>
                       <strong>{run.run_id}</strong>
-                      <em>{run.status}</em>
+                      <em>{run.status} · {run.generation?.generation_status ?? "生成状态未记录"}</em>
                     </span>
                     <small>账号 {run.account_id || '-'}</small>
                     <small>Trace {run.trace_id || '-'}</small>
@@ -175,6 +175,7 @@ export function AdminDebugPage({ token }: { token: string }) {
                     ) : null}
                   </article>
                 ))}
+                {selectedRunId && <section className="trace-meta"><strong>主回答生成汇总（历史未记录为 null）</strong>{visibleRuns.some(run => run.run_id === selectedRunId) ? <pre>{JSON.stringify(visibleRuns.find(run => run.run_id === selectedRunId)?.generation ?? null, null, 2)}</pre> : <p>此运行不在当前列表，请查看下方 generation / summary 事件；不能据此判定历史状态未记录。</p>}</section>}
                 {selectedRunId && traceEvents.length === 0 && !traceLoading ? <p className="empty-text">暂无 trace 事件</p> : null}
                 {!selectedRunId && !traceLoading ? <p className="empty-text">选择最近请求或输入 run_id 后查看执行过程</p> : null}
               </div>
@@ -197,8 +198,8 @@ function VectorStatusPanel({
   error?: string;
   onRefresh: () => void;
 }) {
-  const productCollection = status?.collections.find((item) => item.kind === 'products');
-  const knowledgeCollection = status?.collections.find((item) => item.kind === 'knowledge');
+  const productCollection = status?.collections?.find((item) => item.kind === 'products');
+  const knowledgeCollection = status?.collections?.find((item) => item.kind === 'knowledge');
   return (
     <section className="panel vector-panel">
       <div className="panel-title-row">
@@ -217,7 +218,7 @@ function VectorStatusPanel({
         </div>
         <div className="trace-summary-item">
           <span>索引状态</span>
-          <strong>{status?.ready ? 'ready' : 'initializing'}</strong>
+          <strong>{!status?.enabled ? 'disabled' : status.ready ? 'ready' : 'initializing'}</strong>
         </div>
         <div className="trace-summary-item">
           <span>商品向量</span>
